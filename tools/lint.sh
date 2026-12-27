@@ -34,7 +34,7 @@ die() {
 #   multi   report the first line of each match; the pattern may span lines
 #   loop    report lines matching <pattern> inside the body of a `for` loop
 #   nearby  report lines matching <pattern> unless <extra> matches within the
-#           next <window> lines
+#           next <window> lines (previous ones when <window> is negative)
 # shellcheck disable=SC2016  # perl source, must not be expanded by the shell
 SCANNER='
 use strict; use warnings; use File::Find;
@@ -60,8 +60,9 @@ for my $file (sort @files) {
         for my $i (0 .. $#lines) {
             next unless $lines[$i] =~ $re;
             if ($mode eq "nearby") {
-                my $end = $i + $window; $end = $#lines if $end > $#lines;
-                next if join("\n", @lines[$i .. $end]) =~ $near;
+                my ($from, $to) = $window < 0 ? ($i + $window, $i) : ($i, $i + $window);
+                $from = 0 if $from < 0; $to = $#lines if $to > $#lines;
+                next if join("\n", @lines[$from .. $to]) =~ $near;
             }
             $hit{$i + 1} = 1;
         }
@@ -312,7 +313,8 @@ report 23 "advisory: soft-delete symmetry not statically verifiable; manual revi
 scan '\b(uint8|uint16|uint32|int8|int16|int32)\(\*' app
 report 24 "narrowing/sign-converting cast on pointer dereference (verify range was validated in rules.go or add explicit bounds check)"
 
-scan '\b(uint8|uint16|uint32|uint|uint64)\([a-z][A-Za-z0-9_.]*\)' app
+# A nearby ParseUint or comparison with 0 already guarantees the sign.
+scan_missing '\b(uint8|uint16|uint32|uint|uint64)\([a-z][A-Za-z0-9_.]*\)' -6 'ParseUint\(|(<=?|>=?)\s*0\b' app
 drop "$TESTS"
 report 24 "advisory: int→uint cast on a variable (verify source ≥ 0)"
 

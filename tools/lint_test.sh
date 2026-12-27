@@ -76,6 +76,19 @@ flags 22 $RT 'without BasicAuth' <<< $'\t// gin.BasicAuth SWAGGER_USER\n\tr.GET(
 flags 22 $RT 'gin.Accounts'      <<< $'\tgin.BasicAuth(gin.Accounts{"u": "p"})'
 flags 23 $SC 'many2many'         <<< 'Tags []Tag `gorm:"many2many:x_tags"`'
 flags 24 $UC 'uint16(*in.P)'     <<< $'\tp := uint16(*in.P)'
+flags 24 $UC 'uint(n)'           <<< $'\tn, err := strconv.Atoi(s)\n\treturn uint(n), err'
+
+passes $CT <<'GO'
+package x
+
+func xID(c *gin.Context) (uint, error) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, strconv.IntSize)
+	if err != nil {
+		return 0, errors.New("id must be a positive number")
+	}
+	return uint(id), nil
+}
+GO
 
 passes $UC <<'GO'
 package x
