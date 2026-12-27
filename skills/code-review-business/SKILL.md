@@ -123,7 +123,10 @@ func ProcessOrder(o Order) {
 
 ```go
 func (s *PaymentService) Refund(orderID string) error {
-    order, _ := s.repo.GetOrder(orderID)
+    order, err := s.repo.GetOrder(orderID)
+    if err != nil {
+        return err
+    }
     if order.CreatedAt.Before(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)) {
         return s.legacyRefund(order)
     }
@@ -212,7 +215,7 @@ func (s *StatsUC) DailyRevenue(day time.Time) int64 {
     rows := s.statsRepo.GetDailyAgg(day) // tabel agregat sendiri, diisi cron terpisah
     var total int64
     for _, r := range rows {
-        total += r.Gross * (1 - r.AvgFeeRate) // estimasi pakai rate rata-rata, bukan fee actual
+        total += int64(float64(r.Gross) * (1 - r.AvgFeeRate)) // estimasi pakai rate rata-rata, bukan fee actual
     }
     return total
 }

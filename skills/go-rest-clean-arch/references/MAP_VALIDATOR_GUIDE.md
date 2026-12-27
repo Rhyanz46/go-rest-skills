@@ -2,7 +2,7 @@
 
 > **AI AGENT REFERENCE**: This guide is the authoritative reference for using `github.com/Rhyanz46/go-map-validator/map_validator` in this project. Follow the patterns strictly.
 >
-> **⚠️ IMPORTANT**: Read `ai_instruction/instruction_order.md` for the mandatory learning sequence. Complete `app_package.md` first.
+> **⚠️ IMPORTANT**: Read [instruction_order.md](instruction_order.md) for the mandatory learning sequence. Complete [app_package.md](app_package.md) first.
 >
 > **📌 Source of truth**: This guide mirrors the upstream best practices in [`llms-full.txt`](https://github.com/Rhyanz46/go-map-validator/blob/main/llms-full.txt) and [`AI_GUIDE.md`](https://github.com/Rhyanz46/go-map-validator/blob/main/AI_GUIDE.md). If the upstream evolves, update this file to match — do not diverge silently.
 
@@ -60,8 +60,7 @@ import "github.com/Rhyanz46/go-map-validator/map_validator"
 Go 1.20+ (the library uses generics).
 
 ### 4. Sibling packages expected in this project
-- `pkg/gin_utils` — `MessageResponse`, `DataResponse` helpers. Error responses must use these (see Handler Template).
-- `pkg/auth_utils` — `GetAuthClaim(ctx)` for authenticated-user extraction. Call it in the handler *before* validation.
+- `app/controller/common` — `SendSuccess`, `SendError` and `GetUserIDFromContext` (created in [bootstrap-new-project.md](bootstrap-new-project.md)). Every response goes through them; call `GetUserIDFromContext` *before* validation.
 
 No separate `pkg/map_validator_utils/` is required unless you need shared manipulator helpers (trim, lowercase, etc.) — in that case create it at `pkg/map_validator_utils/utils.go`.
 
@@ -89,7 +88,7 @@ var CreateUserRules = map_validator.BuildRoles().
 func (h *userController) CreateUser(c *gin.Context) {
     req, err := map_validator.ValidateJSON[CreateUser](c.Request, CreateUserRules)
     if err != nil {
-        c.JSON(http.StatusBadRequest, gin_utils.MessageResponse{Message: err.Error()})
+        common.SendError(c, http.StatusBadRequest, err)
         return
     }
     // req is validated, defaults applied, bound into the typed struct.
@@ -184,7 +183,7 @@ Rules stay *next to* the controller because they are part of the HTTP boundary c
 
 ### Rule #3 — naming
 
-`<Action><Resource>Rules` — e.g. `CreateUserRules`, `UpdateTrackRules`, `SendFriendRequestRules`, `ApplyPlanRules`.
+`<Action><Resource>Rules` — e.g. `CreateUserRules`, `UpdateTrackRules`, `SendFriendRequestRules`.
 
 ### Rule #4 — shared rules across handlers
 
@@ -194,55 +193,45 @@ If two handlers need the same rule set (e.g. `Update` and `PartialUpdate`), defi
 
 ## 🏗 Canonical Handler Template
 
-Every HTTP handler in this project should follow this six-step shape.
+Every HTTP handler in this project should follow this five-step shape.
 
 ```go
 func (h *userController) CreateUser(c *gin.Context) {
-    // 1. Auth — extract current user from JWT middleware context
-    authClaim := auth_utils.GetAuthClaim(c.Request.Context())
-    if authClaim.UserID == uuid.Nil {
-        c.JSON(http.StatusForbidden, gin_utils.MessageResponse{Message: "auth required"})
+    // 1. Auth — the user the auth middleware put into the context
+    userID, err := common.GetUserIDFromContext(c)
+    if err != nil {
+        common.SendError(c, http.StatusUnauthorized, err)
         return
     }
 
     // 2. Path params — parse URI-level identifiers
-    orgID, err := uuid.Parse(c.Param("org_id"))
+    orgID, err := uuid.Parse(c.Param("org-id"))
     if err != nil {
-        c.JSON(http.StatusBadRequest, gin_utils.MessageResponse{Message: "invalid org_id"})
+        common.SendError(c, http.StatusBadRequest, errors.New("invalid org-id"))
         return
     }
 
     // 3. Validate body — the ONLY place map_validator is called
-    req, err := map_validator.ValidateJSON[CreateUser](c.Request, CreateUserRules)
+    req, err := map_validator.ValidateJSON[CreateUserRequest](c.Request, CreateUserRules)
     if err != nil {
-        c.JSON(http.StatusBadRequest, gin_utils.MessageResponse{Message: err.Error()})
+        common.SendError(c, http.StatusBadRequest, err)
         return
     }
 
-    // 4. Authorization — business rule: can this user perform this action?
-    //    (distinct from authentication above)
-    if err := h.checkPermission(authClaim, orgID); err != nil {
-        c.JSON(http.StatusForbidden, gin_utils.MessageResponse{Message: err.Error()})
-        return
-    }
-
-    // 5. Service call — delegate to the use case layer
-    res, status, err := h.userUseCase.CreateUser(c.Request.Context(), authClaim.UserID, orgID, req)
+    // 4. Use case — receives its own request type, and decides whether userID may
+    //    do this in orgID (403 / 404 come back as code + err)
+    res, code, err := h.userUseCase.CreateUser(c.Request.Context(), userID, orgID, transformToUseCaseCreateUser(req))
     if err != nil {
-        if status == http.StatusInternalServerError {
-            c.JSON(status, gin_utils.MessageResponse{Message: "internal server error"})
-            return
-        }
-        c.JSON(status, gin_utils.MessageResponse{Message: err.Error()})
+        common.SendError(c, code, err) // logs 5xx and hides the detail from the client
         return
     }
 
-    // 6. Response
-    c.JSON(status, gin_utils.DataResponse{Message: "user created", Data: res})
+    // 5. Response — the controller's own response type
+    common.SendSuccess(c, code, transformToUserResponse(res))
 }
 ```
 
-Never inline business logic between steps 3 and 5 — that belongs in the use case.
+Never inline business logic or permission checks between steps 3 and 4 — they belong in the use case.
 
 ---
 
@@ -263,7 +252,7 @@ Never inline business logic between steps 3 and 5 — that belongs in the use ca
 |---|---|---|
 | `rules := BuildRoles()...Done()` inside handler | Re-allocates on every request, no concurrency reuse | Package-level `var` |
 | `Rules{Type: reflect.String, Max: SetTotal(100)}` when `Str().WithMax(100)` fits | Harder to read, bypasses short-constructor ergonomics | Use `Str()`, `Email()`, `UUID()`, etc. |
-| `c.JSON(400, ErrorResponse{Message: "validation failed: " + err.Error()})` | Wraps the library's error with a useless prefix | Forward `err.Error()` verbatim |
+| `c.JSON(400, ErrorResponse{Message: "validation failed: " + err.Error()})` | Wraps the library's error with a useless prefix, bypasses the shared envelope | `common.SendError(c, http.StatusBadRequest, err)` |
 | `if strings.Contains(err.Error(), "...") { ... }` | Couples handler to error text | Use sentinels `ErrNoRules`, `ErrInvalidJsonFormat` if branching is needed |
 | Validating enum values in the use case with a for-loop | Duplicates rule logic, drifts out of sync | `StrEnum(...)` in the rule — single source of truth |
 | Using `c.ShouldBindJSON(&req)` with `binding:"required"` struct tags | That's the GIN built-in path, not `map_validator` | Replace with `ValidateJSON[T]` |
@@ -282,12 +271,12 @@ Use the legacy 5-step pipeline **only** when `ValidateJSON[T]` is insufficient. 
 ```go
 op, err := map_validator.NewValidateBuilder().SetRules(UpdateUserRules).LoadJsonHttp(c.Request)
 if err != nil {
-    c.JSON(http.StatusBadRequest, gin_utils.MessageResponse{Message: err.Error()})
+    common.SendError(c, http.StatusBadRequest, err)
     return
 }
 extra, err := op.RunValidate()
 if err != nil {
-    c.JSON(http.StatusBadRequest, gin_utils.MessageResponse{Message: err.Error()})
+    common.SendError(c, http.StatusBadRequest, err)
     return
 }
 
@@ -492,10 +481,9 @@ Use this before merging a PR that touches validation code.
 - [ ] MUST NOT invent validation for fields the user didn't request
 
 ### Handler flow (MUST)
-- [ ] Handler order: auth → path params → validate body → authorization → service call → response
-- [ ] Forward `err.Error()` as-is
-- [ ] Log internal errors; return generic message for 500 responses
-- [ ] Use `gin_utils.MessageResponse` / `gin_utils.DataResponse` for responses
+- [ ] Handler order: auth → path params → validate body → use case (including authorization) → response
+- [ ] Pass the validator error to `common.SendError` as-is
+- [ ] Every response goes through `common.SendSuccess` / `common.SendError` (which logs 5xx and hides the detail)
 
 ### Testing (SHOULD)
 - [ ] Every rule has happy-path + at least one unhappy-path test

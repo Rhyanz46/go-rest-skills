@@ -38,7 +38,7 @@ This guide provides:
    - Outcome: Can initialize and wire the complete application
 
 4. **📖 Fourth: `MAP_VALIDATOR_GUIDE.md`**
-   - Purpose: Learn request validation patterns (v0.0.41+ idioms)
+   - Purpose: Learn request validation patterns
    - Prerequisites: app_package.md (for controller context)
    - Goal: Replace `c.ShouldBindJSON` with `map_validator.ValidateJSON[T]` + short constructors (`Str`, `Int`, `Email`, `UUID`, `StrEnum`, `IntEnum`, `NestedObject`, `ListOfObject`) and chain helpers (`.Nullable`, `.Default`, `.WithMin`, `.WithMax`, `.Between`, `.Regex`, `.WithMsg`, `.UniqueFrom`, `.WithRequiredIf`, `.WithRequiredWithout`). Declare rules as package-level `var` (safe for concurrent use). 5-step pipeline is an escape hatch for advanced cases only.
    - Outcome: Can implement proper request validation
@@ -62,6 +62,12 @@ This guide provides:
    - When to implement: After all business features are working
    - **AI Agent Rule**: Do not implement APM if app_package.md is <99% complete
    - Outcome: Can add APM tracking and structured logging
+
+### **Alongside the phases: working documents**
+
+- `bootstrap-new-project.md` — starting a new project: read it right after Phase 1. It holds the complete, compiled starting code.
+- `feature-recipe.md` — adding a feature end-to-end: read it after `app_package.md`, and copy its structure.
+- `anti-patterns.md` — wrong vs right, by topic: read the matching section before writing or reviewing code.
 
 ## 🔄 Implementation Flow Chart
 

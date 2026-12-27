@@ -27,7 +27,7 @@ Untuk update ke versi terbaru:
 
 ### `go-rest-clean-arch`
 
-Playbook kanonik untuk Go REST backend dengan gaya **Clean Architecture** (controller → use_case → repository), validasi request berbasis `map_validator`, dan urutan belajar **Stop-and-Wait** dari `ai_instruction/`.
+Playbook kanonik untuk Go REST backend dengan gaya **Clean Architecture** (controller → use_case → repository), validasi request berbasis `map_validator`, dan urutan belajar **Stop-and-Wait**.
 
 Pakai skill ini saat:
 - Mendesain, scaffold, atau refactor Go REST service di gaya ini
@@ -83,8 +83,7 @@ Bagian 🟡 itu yang biasanya paling berharga — bukan menyuruh ubah, tapi meny
 ```
 .
 ├── .claude-plugin/
-│   ├── marketplace.json     # marketplace manifest
-│   └── plugin.json          # plugin manifest
+│   └── marketplace.json     # manifest marketplace + daftar skill
 ├── skills/
 │   ├── go-rest-clean-arch/
 │   │   ├── SKILL.md
@@ -93,7 +92,8 @@ Bagian 🟡 itu yang biasanya paling berharga — bukan menyuruh ubah, tapi meny
 │       ├── SKILL.md
 │       └── README.md
 ├── tools/
-│   └── lint.sh              # static analysis helper
+│   ├── lint.sh              # cek otomatis hard rules
+│   └── lint_test.sh         # tes untuk lint.sh
 └── CHANGELOG.md             # version history
 ```
 

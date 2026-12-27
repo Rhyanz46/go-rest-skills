@@ -5,7 +5,7 @@ description: Canonical playbook for Go REST backends that follow the Clean Archi
 
 # go-rest-clean-arch — Playbook for Go REST backends in Clean Architecture style
 
-This skill is the **canonical doctrine** for Go REST backends in this style — projects pin a version (e.g. `go-rest-clean-arch@v0.1.0`) from their `CLAUDE.md` and read from here. References live under `references/`; this SKILL.md is the entry point that tells future Claude **what to read, in what order, and what hard rules to enforce**.
+This skill is the **canonical doctrine** for Go REST backends in this style — projects pin a version (e.g. `go-rest-clean-arch@<tag>`) from their `CLAUDE.md` and read from here. References live under `references/`; this SKILL.md is the entry point that tells future Claude **what to read, in what order, and what hard rules to enforce**.
 
 ## When this skill applies
 
@@ -36,7 +36,12 @@ The rules are grouped to make scanning easier; the numbering is global so you ca
 ### Architecture & contracts
 
 4. **Layer dependency direction is one-way.** Controller depends on use_case, use_case depends on repository. Never the other direction. No business logic in controllers, no HTTP types in use_case, no GORM types leaking out of repository.
-5. **Signature `(result, statusCode int, error)` is mandatory below the controller.** Every public method on a repository or use_case returns this trio. The controller is the only place that converts `int` → HTTP response. Do not return `(result, error)` and let the controller "assume 500"; do not return `(int, error)` without a result; do not invent ad-hoc error wrappers per feature.
+5. **Every public repository and use_case method ends its return values with `statusCode int, error`.** What comes before them is the result:
+   - One result → `(*T, int, error)`: `GetOne`, `Create`, `Update`, and use_case methods.
+   - A page of results in a repository → `([]T, int64, int, error)`: items, total, code, error. `Count` → `(int64, int, error)`.
+   - Nothing to return, such as `Delete` → `(int, error)`. If there *is* a result, return it; do not drop it.
+
+   The controller is the only place that converts `int` → HTTP response. Do not return `(result, error)` and let the controller "assume 500", and do not invent ad-hoc error wrappers per feature.
 6. **Each layer owns its own contract — both interface AND models.** Three pieces per feature, three layers:
    - **Repository layer** owns `XRepository` interface in `app/repository/<feature>/interfaces.go` *plus* GORM-aware models in `models.go` (struct tags, schema imports). The use_case calls the **interface**, never the concrete `*xRepository` struct.
    - **Use_case layer** owns `XUseCase` interface in `app/use_case/<feature>/interfaces.go` *plus* domain-level structs (no GORM tags, no `gin.Context`, no JSON tags). The controller calls the **interface**, never the concrete `*xUseCase` struct.
@@ -53,14 +58,14 @@ The rules are grouped to make scanning easier; the numbering is global so you ca
 8. **Filter Pattern is mandatory** for every list/query operation in repositories — see `references/app_package.md`. Never `GetByEmail`, `GetByID`, `FindByStatus`. One `<Entity>Filter` struct per entity, one `applyXFilters(query, filter)` helper, every list/getone goes through it.
 9. **Validation lives in `rules.go` as package-level `var`** declared via `map_validator.BuildRoles()`, called from controllers with `map_validator.ValidateJSON[T]`. Do **not** use `c.ShouldBindJSON` or `binding:"..."` tags for validation in this style.
 10. **Reuse shared utilities — never duplicate logic per feature.** Cross-cutting concerns must come from the shared `pkg/` layer or `app/*/common/`, not be re-implemented inside a feature folder. The canonical reusables:
-    - **Pagination** → `pkg/paginate_utils/` (`PaginateData`, `Paginate(p)` GORM scope, `NewPagination(paginate, total)` response envelope). Every list endpoint accepts `*paginate_utils.PaginateData` in the use_case signature, the repo applies it via `db.Scopes(paginate_utils.Paginate(p))`, and the response wraps the slice with `paginate_utils.NewPagination(...)`. Never write per-feature `page`/`page_size` parsing, offset math, or response-shape code.
-    - **Error mapping** → `app/use_case/common/error_mapper.go` and `app/repository/common/`. Use them; do not invent new repo-error → HTTP-status conversions per feature.
+    - **Pagination** → `pkg/paginate_utils/` (`PaginateData`, `Paginate(p)` GORM scope, `NewPagination(paginate, total)` response envelope). Every list endpoint accepts `*paginate_utils.PaginateData` in the use_case signature, the repo applies it via `db.Scopes(paginate_utils.Paginate(p))`, and the response wraps the slice with `paginate_utils.NewPagination(...)`. The controller reads `?page=` and `?page-size=` with `common.GetPaginate(c)`. Never write per-feature query parsing, offset math, or response-shape code.
+    - **Error mapping** → `common.HandleGORMError` in `app/repository/common/error_helpers.go` (GORM error → status code) and `app/use_case/common/error_mapper.go` (repository error → domain error). Use them; do not invent new repo-error → HTTP-status conversions per feature.
     - **Response envelope** → `app/controller/common/response.go` (`SendSuccess`, `SendError`). Do not hand-roll `c.JSON(...)` shapes per controller.
-    - **Timezone helpers** → `app/use_case/common/timezone.go` (`ReinterpretDateInTZ`, `LoadLocationOrDefault`, `StartOfDayInTZ`, `EndOfDayInTZ`). **Never call `time.LoadLocation(...)` directly in `app/use_case/**/*.go`** — every "load this TZ string into a `*time.Location`" must go through `common.LoadLocationOrDefault`. The helper centralises the `Asia/Jakarta` fallback and gives one place to swap behaviour later. Direct `time.LoadLocation` calls also tend to silently `_` the error (a smell).
+    - **Timezone helpers** → `app/use_case/common/timezone.go` (`ReinterpretDateInTZ`, `LoadLocationOrDefault`, `StartOfDayInTZ`, `EndOfDayInTZ`). **Never call `time.LoadLocation(...)` directly in `app/use_case/**/*.go`** — every "load this TZ string into a `*time.Location`" must go through `common.LoadLocationOrDefault`. The helper centralises the fallback (`DefaultTimezone`, then UTC) and gives one place to swap behaviour later. Direct `time.LoadLocation` calls also tend to silently `_` the error (a smell).
 
     When the user asks to "add pagination / filtering / error handling / timestamps to feature X", first **grep for existing helpers** in `pkg/` and `app/*/common/`, reuse them, and only add to the shared util if a genuinely new pattern is needed (and then move it to `common/` so the next feature inherits it).
 11. **No N+1 queries from the use_case layer.** When iterating a slice of entities, never call `repo.GetOne(...)`, `repo.List(filter for a single ID)` or any other per-item query inside the loop. Three accepted shapes instead:
-    - **Batch fetch then assemble in memory** — collect IDs first, call `repo.List(filter{Ids: ids})` (or a dedicated `GetByIDs`) once, build a `map[ID]Entity`, then enrich the slice.
+    - **Batch fetch then assemble in memory** — collect IDs first, call `repo.List(filter{Ids: ids})` once, build a `map[ID]Entity`, then enrich the slice.
     - **Eager-load at the repo layer** — push the relation into the repo via GORM `Preload(...)` / `Joins(...)` so the controller/use_case never has to fetch it again.
     - **Dedicated batch / aggregate method** — when the join is non-trivial, add a new method to the repo (`ListWithRelations`, `GetSummariesByDates`) and use that. Do **not** paper over the problem with a goroutine fan-out.
 
@@ -68,7 +73,7 @@ The rules are grouped to make scanning easier; the numbering is global so you ca
 
 ### Discipline
 
-12. **No silent placeholder / no-op functions.** A function that returns `nil` with a comment like `// In production this should ...` lies to its caller. If the implementation isn't ready: return a specific error (`errors.New("not implemented: <reason>")`), don't expose the function on the interface, or remove it entirely. Stub no-ops have shipped real bugs in this codebase (e.g. `ApplyPlan` rewrite mode silently doing nothing because the delete helper was a `return nil` placeholder).
+12. **No silent placeholder / no-op functions.** A function that returns `nil` with a comment like `// In production this should ...` lies to its caller. If the implementation isn't ready: return a specific error (`errors.New("not implemented: <reason>")`), don't expose the function on the interface, or remove it entirely. Stub no-ops have shipped real bugs in this codebase (e.g. an "overwrite" mode that silently kept the old rows because its delete helper was a `return nil` placeholder).
 13. **Output timestamps stay UTC RFC3339, by design.** Use `time.Time` in response structs and let Go marshal it as `2026-04-26T12:34:56Z`. The frontend converts to user locale. Do **not** call `.In(userLoc)` before marshaling — that decision was tried, reverted, and the outcome was "client converts" wins. Filter inputs and bucket logic still use the user's TZ; only the JSON wire format is UTC.
 14. **Swagger annotations only on HTTP handler functions** in controllers — never on use_case, repository, or private helpers.
 15. **APM and structured logging** come last; require Phase 1–2 to be 99% complete (per `instruction_order.md`).
@@ -117,7 +122,7 @@ The rules are grouped to make scanning easier; the numbering is global so you ca
     **Why this rule:** during an incident, the only thing the user can copy out of the browser is the `request_id`. Without it, you grep logs by timestamp and pray. With it, one `grep` returns the full request lifecycle: middleware → controller → use_case → repo → DB error. The rule pays for itself the first time production breaks.
 19. **Never ignore errors. Every `error` return is checked, propagated, or justified.**
     - **Forbidden by default:** `result, _ := f()`, `_ = f()`, `go f()` where `f` returns `error`.
-    - **Allowed only with an inline `// ignored: <reason>` comment** that names the specific reason — e.g. `_ = json.Marshal(v)  // ignored: marshal of known-good value cannot fail` or `_ = rows.Close()  // ignored: best-effort cleanup, primary error already returned`. The comment is the audit trail.
+    - **Allowed only with an inline `// ignored: <reason>` comment** that names the specific reason — e.g. `b, _ := json.Marshal(v)  // ignored: a struct of strings cannot fail to marshal` or `_ = rows.Close()  // ignored: best-effort cleanup, primary error already returned`. The comment is the audit trail.
     - **Goroutines must surface errors.** Either:
       - The goroutine writes the error to a channel that the caller drains, or
       - The goroutine logs the error itself (with `request_id` from context per rule #18), or
@@ -135,7 +140,7 @@ The rules are grouped to make scanning easier; the numbering is global so you ca
     - **`time.NewTicker` / `time.NewTimer`** → `defer ticker.Stop()`. Especially long-lived tickers spawned from goroutines.
     - **Long-running goroutines** must accept a `context.Context` (or a `done <-chan struct{}`) and exit when it's cancelled. The pattern: spawn at startup with the app's root context, cancel on `SIGTERM`. Never spawn a goroutine that has no termination contract — it will outlive the request, the user, and eventually the server.
     - **Channels** that are sent to in a loop must have a documented close discipline. Forgotten close → leaked receivers blocked forever.
-    - **Repositories that open transactions** (`db.Begin()`) must `defer tx.Rollback()` and explicitly `tx.Commit()` on the happy path; the rollback is a no-op after a successful commit.
+    - **Transactions** → prefer `db.Transaction(func(tx *gorm.DB) error {...})`, which commits or rolls back for you. With a manual `db.Begin()`, `defer tx.Rollback()` and explicitly `tx.Commit()` on the happy path; the rollback is a no-op after a successful commit.
 
     **Tools:**
     - `go vet ./...` (covers `lostcancel` plus several leak smells) — run in CI.
@@ -184,7 +189,7 @@ The rules are grouped to make scanning easier; the numbering is global so you ca
 
     - **Streaming**: results need to be consumed as they arrive (e.g. write each enriched item to an SSE/WebSocket the moment it's ready, instead of buffering the whole list).
     - **Worker pool with a job queue**: a fixed pool of N workers drains a `chan Job` and emits to a `chan Result` — useful when the same workers are reused across multiple requests, or when jobs take wildly varying times.
-    - **Backpressure**: a buffered channel `chan struct{}` of size N acts as a counting semaphore — workers `<- sem` before doing work and `sem <-` after; exceeds N → block.
+    - **Backpressure**: a buffered channel `chan struct{}` of size N acts as a counting semaphore — send (`sem <- struct{}{}`) before doing work, receive (`<-sem`) after; more than N in flight → the send blocks.
 
     Canonical channel-semaphore + WaitGroup fan-out (use this when errgroup doesn't fit):
 
@@ -193,9 +198,14 @@ The rules are grouped to make scanning easier; the numbering is global so you ca
     results := make(chan EnrichedItem, len(items))
     var wg sync.WaitGroup
 
+    fanOut:
     for i := range items {
+        select {
+        case sem <- struct{}{}:              // acquire slot (blocks if 10 in flight)
+        case <-ctx.Done():
+            break fanOut                     // cancelled: start no more work
+        }
         wg.Add(1)
-        sem <- struct{}{}                    // acquire slot (blocks if 10 in flight)
         go func(i int) {
             defer wg.Done()
             defer func() { <-sem }()         // release slot
@@ -214,6 +224,9 @@ The rules are grouped to make scanning easier; the numbering is global so you ca
 
     for r := range results {
         // process as they come in (stream to client, etc.)
+    }
+    if err := ctx.Err(); err != nil {
+        return nil, http.StatusInternalServerError, err   // the list is incomplete
     }
     ```
 
@@ -258,7 +271,7 @@ The rules are grouped to make scanning easier; the numbering is global so you ca
     Three operational consequences:
     - **Production**: keep `SWAGGER_USER` and `SWAGGER_PASSWORD` unset to disable Swagger entirely. Internal staging may set them.
     - **CI / scanners**: any pen-test that finds an unauthenticated `/swagger/index.html` is a hard-fail bug — file it immediately.
-    - **Adding a new env**: `config/init_helpers.go` reads the two env vars unconditionally; the gate is only at the route registration site, so the config struct is the single source of truth.
+    - **Adding a new env**: `config/config.go` reads the two env vars unconditionally; the gate is only at the route registration site, so the config struct is the single source of truth.
 
     **Why:** Swagger UI is a friendly attack surface. It documents every authenticated endpoint, every parameter shape, every error condition. An attacker scanning your domain finds it once and has a complete reconnaissance map for free. Even read-only access leaks more than is comfortable. Treat it like an admin panel, not a public doc page.
 23. **Always review for orphaned data. Every parent delete has an explicit cascade policy.** Whenever a row is deleted (hard or soft), every row that references it must follow a deliberate, documented strategy. Three legal options — pick one per parent/child relation, never leave it implicit:
@@ -276,26 +289,39 @@ The rules are grouped to make scanning easier; the numbering is global so you ca
     // join table behaves correctly: deleting a track removes its track_tags rows.
     ```
 
-    **(b) Explicit cleanup in the use_case, in one transaction.** When the relationship is more than a simple owned-by (e.g. cross-feature, audit-logged), the use_case opens a transaction, deletes children explicitly, deletes parent, commits. Rule #20 (`defer tx.Rollback()`) applies.
+    **(b) Explicit cleanup, in one transaction.** When the relationship is more than a simple owned-by (e.g. cross-feature, audit-logged), the use_case calls **one repository method** that deletes the children, then the parent, inside `db.Transaction`. The transaction lives in the repository: `*gorm.DB` and `schemas` never appear in a use_case (rule #4).
 
     ```go
-    func (r *templatePlanUseCase) DeleteTemplate(ctx context.Context, id uint, ownerID uuid.UUID) (int, error) {
-        return r.templatePlanRepo.WithTx(ctx, func(tx *gorm.DB) (int, error) {
-            if _, err := tx.Where("template_plan_id = ?", id).Delete(&schemas.RecurringApplicationLog{}).Error; err != nil {
-                return http.StatusInternalServerError, err
+    // app/repository/template_plans_repository/repository.go
+    func (r *templatePlanRepository) DeleteWithLogs(ctx context.Context, filter TemplatePlanFilter) (int, error) {
+        if filter.Id == nil || filter.OwnerUserID == nil {
+            return http.StatusBadRequest, errors.New("id and owner are required")
+        }
+        err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+            // Ownership first: another user's ID must not delete any log.
+            var plan schemas.TemplatePlan
+            if err := tx.Where("id = ? AND owner_user_id = ?", *filter.Id, *filter.OwnerUserID).First(&plan).Error; err != nil {
+                return err
             }
-            if _, err := tx.Where("id = ? AND owner_user_id = ?", id, ownerID).Delete(&schemas.TemplatePlan{}).Error; err != nil {
-                return http.StatusInternalServerError, err
+            if err := tx.Where("template_plan_id = ?", plan.ID).Delete(&schemas.RecurringApplicationLog{}).Error; err != nil {
+                return err
             }
-            return http.StatusOK, nil
+            return tx.Delete(&plan).Error
         })
+        if err != nil {
+            return common.HandleGORMError(err)
+        }
+        return http.StatusOK, nil
     }
     ```
 
     **(c) Refuse the delete with 409 Conflict** when children exist and orphaning them would lose data the operator might want to recover. The error tells the caller what blocks the delete:
 
     ```go
-    count, _ := r.repo.CountChildren(ctx, parentID)
+    count, code, err := u.deps.ChildrenRepo.Count(ctx, ChildFilter{ParentID: &parentID})
+    if err != nil {
+        return code, common.RepositoryErrorToDomain(code, err)
+    }
     if count > 0 {
         return http.StatusConflict, fmt.Errorf("cannot delete: %d dependent records still exist", count)
     }
@@ -311,7 +337,7 @@ The rules are grouped to make scanning easier; the numbering is global so you ca
     1. List every table that holds a column referencing this one (FK or logical).
     2. For each, declare the policy: CASCADE / explicit / refuse-409.
     3. If CASCADE: verify the GORM tag (`constraint:OnDelete:CASCADE`) is on the schema and migration was run.
-    4. If explicit: verify the use_case wraps both deletes in one transaction (rule #20).
+    4. If explicit: verify one repository method does both deletes in one transaction (rule #20).
     5. If refuse: verify the controller returns 409 with a useful message.
     6. Add an integration test that creates parent + child, calls the delete path, asserts the child is gone (or 409 returned, with no partial mutation).
     7. For external-service references, add (or confirm existence of) the periodic reconciliation job.
@@ -392,12 +418,12 @@ Read references in this exact sequence. Each line is a checkpoint — confirm un
 |------:|:----|:----|
 | 0 | `references/instruction_order.md` | Always first. Re-read the rules + checkpoints below before starting any non-trivial task in such a project. |
 | 1.1 | `references/project_architecture.md` | Before designing or touching any layer. Cements Clean Architecture principles, layer responsibilities, allowed dependencies. |
-| 1.2 | `references/app_package.md` | Before creating or modifying any file under `app/`. This is the longest doc — only read sections relevant to the task (controller, use_case, repository, filter pattern, errors, transforms). 99% adherence is required before Phase 2/3. |
+| 1.2 | `references/app_package.md` | Before creating or modifying any file under `app/`. Layer rules, naming, filter pattern, errors, transforms; the full code is in `feature-recipe.md`. 99% adherence is required before Phase 2/3. |
 | 2.1 | `references/main_and_routes_guide.md` | Before touching `main.go`, `routes/`, or the wiring between layers. Covers dependency injection and route grouping. |
-| 2.2 | `references/MAP_VALIDATOR_GUIDE.md` | Before adding or changing any controller request struct or `rules.go`. Use the v0.0.41+ short-constructor idioms (`Str`, `Int`, `Email`, `UUID`, `StrEnum`, `IntEnum`, `NestedObject`, `ListOfObject`) and chain helpers (`.Nullable`, `.Default`, `.WithMin`, `.WithMax`, `.Between`, `.Regex`, `.WithMsg`, `.UniqueFrom`, `.WithRequiredIf`, `.WithRequiredWithout`). The 5-step pipeline is an escape hatch only. |
+| 2.2 | `references/MAP_VALIDATOR_GUIDE.md` | Before adding or changing any controller request struct or `rules.go`. Use the short-constructor idioms (`Str`, `Int`, `Email`, `UUID`, `StrEnum`, `IntEnum`, `NestedObject`, `ListOfObject`) and chain helpers (`.Nullable`, `.Default`, `.WithMin`, `.WithMax`, `.Between`, `.Regex`, `.WithMsg`, `.UniqueFrom`, `.WithRequiredIf`, `.WithRequiredWithout`). The 5-step pipeline is an escape hatch only. |
 | 3.1 (optional) | `references/swagger_annotation_guide.md` | Only after controllers + routes are working end-to-end. Annotate **HTTP handler functions only** — never use_case, repository, or private helpers. |
 | 3.2 (optional) | `references/apm_and_log_guide.md` | Only when Phase 1–2 are 99% complete and all business features are working. |
-| Sidebar | `references/anti-patterns.md` | Whenever you're about to write or review a loop with a repo call, a transform between layers, a filter struct, a placeholder function, or a timezone-dependent calculation. Concrete "salah vs benar" examples for every hard rule. |
+| Sidebar | `references/anti-patterns.md` | Whenever you're about to write or review a loop with a repo call, a transform between layers, a filter struct, a placeholder function, or a timezone-dependent calculation. Concrete "salah vs benar" examples for most hard rules. |
 | Recipe | `references/feature-recipe.md` | Whenever you're adding a new feature end-to-end. Concrete walkthrough: file layout per layer, schema + AutoMigrate, central wiring (`repositories.go` / `use_cases.go` / `controllers.go`), routes setup, ownership filter from controller, computed filter translation in use_case, datetime validation note. Use the `reminders` example as template. |
 | Bootstrap | `references/bootstrap-new-project.md` | Whenever the user starts a brand-new Go REST project that should adopt this playbook from day one. Covers `go mod init`, dependency list, directory skeleton, the four shared utility packages (`pkg/paginate_utils/`, `app/*/common/`), database bootstrap, empty central wiring, `CLAUDE.md` pointer, and lint integration. End state: a project that compiles with zero features but is ready for the first one. |
 
@@ -435,26 +461,28 @@ Lanjut ke layer berikutnya?
 
 ## Lint contracts (automated rule enforcement)
 
-Every static-auditable hard rule has a matching shell-script check in `tools/lint.sh` at the plugin repo root. Drop it into a project's CI to catch violations automatically — humans don't have to remember to grep. The script flags:
+`tools/lint.sh` at the plugin repo root checks what can be recognised from the source text. It catches the common shapes, not every violation: rules without an entry below, and everything marked *heuristic*, still need review. The script flags:
 
 - Forbidden imports per layer (rule #4): GORM/schemas/gin in the wrong package.
 - GORM tags outside repository/schemas (rule #6).
 - `*gin.Context` / `GetAuthClaim` outside controllers (rule #7).
 - Repo methods named `GetByX`/`FindByX` (rule #8).
 - `c.ShouldBindJSON` or `binding:` tags in controllers (rule #9).
-- `time.LoadLocation` outside `app/use_case/common/timezone.go` (rule #10).
-- Hand-rolled pagination math, raw `gin.H` responses (rule #10).
+- `time.LoadLocation` outside `app/use_case/common/timezone.go`, hand-rolled pagination math, raw `gin.H` responses (rule #10).
 - Use_case loops with repo method calls inside (rule #11, heuristic).
 - Placeholder/TODO no-op comments (rule #12, heuristic).
 - `time.Time.In(loc)` inside transform.go (rule #13, output-UTC).
+- Wrong casing in `json:` / `form:` tags and route paths (rule #17).
+- Internal errors sent to the client (rule #18).
+- Discarded errors and single-value type assertions (rule #19, heuristic).
+- `context.WithCancel` and friends without `defer cancel()` (rule #20, heuristic).
+- Swagger registered without Basic Auth (rule #22).
+- Relations without a declared `OnDelete` policy (rule #23, heuristic).
+- Narrowing casts on dereferenced pointers (rule #24, heuristic).
 
-Wire it via Makefile + CI — see `references/bootstrap-new-project.md` Step 10 for the canonical setup. Existing projects can run it ad-hoc:
+Exit codes: `0` clean, `1` violations (file:line, grouped by rule), `2` the check could not run. Treat `2` as a failure in CI.
 
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/Rhyanz46/go-rest-skills/main/tools/lint.sh)
-```
-
-Violations exit non-zero with file:line citations grouped by rule. Heuristic checks (rules #11, #12) may have false positives — verify before refactoring.
+Copy the script into the project as `scripts/lint-arch.sh` and run it through Makefile + CI — [references/bootstrap-new-project.md](references/bootstrap-new-project.md) has the setup. Do not run it as `bash <(curl ...)`: when the download fails, that exits `0` and looks clean. Heuristic checks may have false positives — verify before refactoring.
 
 ## Pointers, not paraphrases
 
