@@ -34,13 +34,13 @@ die() {
 #   multi   report the first line of each match; the pattern may span lines
 #   loop    report lines matching <pattern> inside the body of a `for` loop
 #   nearby  report lines matching <pattern> unless <extra> matches within the
-#           next <window> lines (previous ones when <window> is negative)
+#           next <window> lines (previous ones when <window> is negative).
+#           %NAME% in <extra> stands for what group 1 of <pattern> captured.
 # shellcheck disable=SC2016  # perl source, must not be expanded by the shell
 SCANNER='
 use strict; use warnings; use File::Find;
 my ($mode, $pattern, $extra, $window, @paths) = @ARGV;
 my $re = qr/$pattern/m;
-my $near = length $extra ? qr/$extra/m : undef;
 my @files;
 for my $p (grep { -e } @paths) {
     find({ no_chdir => 1, wanted => sub {
@@ -59,22 +59,30 @@ for my $file (sort @files) {
     if ($mode eq "line" || $mode eq "nearby") {
         for my $i (0 .. $#lines) {
             next unless $lines[$i] =~ $re;
+            my $name = quotemeta($1 // "");
             if ($mode eq "nearby") {
                 my ($from, $to) = $window < 0 ? ($i + $window, $i) : ($i, $i + $window);
                 $from = 0 if $from < 0; $to = $#lines if $to > $#lines;
-                next if join("\n", @lines[$from .. $to]) =~ $near;
+                (my $near = $extra) =~ s/%NAME%/$name/g;
+                next if join("\n", @lines[$from .. $to]) =~ /$near/m;
             }
             $hit{$i + 1} = 1;
         }
     } elsif ($mode eq "multi") {
         while ($src =~ /$re/g) { $hit{ $line_at->($-[0]) } = 1 }
     } elsif ($mode eq "loop") {
-        # Header may hold one composite literal: for _, x := range []T{a, b} {
-        while ($src =~ /^[ \t]*for\b[^{\n]*(?:\{[^{}\n]*\}[ \t]*)?(\{(?:[^{}]++|(?1))*\})/mg) {
-            my ($start, $body) = ($-[1], $1);
+        # Same length as $src with strings, runes and comments blanked, so braces
+        # inside them cannot unbalance the loop matcher.
+        (my $code = $src) =~ s{(//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|`[^`]*`|\x27(?:\\.|[^\x27\\\n])+\x27)}{
+            (my $blank = $1) =~ s/[^\n]/ /g; $blank
+        }gse;
+        # A brace group followed by another one on the same line belongs to the
+        # header: for _, x := range []T{{1}, {2}} {
+        while ($code =~ /^[ \t]*for\b(?:[^{}]|(\{(?:[^{}]++|(?1))*+\})(?=[^{}\n]*\{))*+(\{(?:[^{}]++|(?2))*+\})/mg) {
+            my ($start, $body) = ($-[2], $2);
             my $resume = $start + 1;
             while ($body =~ /$re/g) { $hit{ $line_at->($start + $-[0]) } = 1 }
-            pos($src) = $resume;
+            pos($code) = $resume;
         }
     } else { die "unknown mode $mode\n" }
     print "$file:$_:$lines[$_ - 1]\n" for sort { $a <=> $b } keys %hit;
@@ -107,6 +115,13 @@ report() {
     fi
 }
 
+# Prints what a reviewer should look at, without failing the lint.
+advise() {
+    [[ -n "$MATCHES" ]] || return 0
+    printf '\n[advisory, rule #%s] %s\n' "$1" "$2"
+    printf '%s\n' "$MATCHES" | sed 's/^/  /'
+}
+
 matched_files() { printf '%s\n' "$MATCHES" | cut -d: -f1 | sort -u; }
 
 # ---- preconditions ----------------------------------------------------------
@@ -119,7 +134,7 @@ fi
 command -v perl >/dev/null 2>&1 || die "perl is required but was not found; nothing was checked"
 
 TESTS='_test\.go:[0-9]+:'
-IGNORED='// ignored: *[^ ]'
+IGNORED='// ignored: *[[:alnum:]]'
 ALL_GO=(app pkg routes database config cmd main.go)
 
 echo "go-rest-clean-arch lint — scanning $(pwd)"
@@ -247,14 +262,14 @@ scan '^\s*\w+\s*:?=\s*[^\n]*\.\((?!type\))[\w.*\[\]{}]+\)\s*(?://.*)?$|[(,]\s*[\
 drop "$TESTS"
 report 19 "single-value type assertion (use two-value form: v, ok := i.(T))"
 
-scan_multi 'go\s+func\([^)]*\)\s*\{[^}]{0,200}\b_\s*=\s*\w' app
+scan_multi "go\\s+func\\([^)]*\\)\\s*\\{[^}]{0,200}\\b_\\s*=\\s*\\w(?![^\\n]*${IGNORED})" app
 drop "$TESTS"
 report 19 "goroutine likely swallows error (assign to _ instead of logging it)"
 
 # ---- Rule #20: resource cleanup ---------------------------------------------
 
-scan_missing 'context\.(WithCancel|WithTimeout|WithDeadline)\(' 8 '^\s*(?:defer\s+)?cancel\(\)' app
-report 20 "context.WithCancel/WithTimeout/WithDeadline without 'defer cancel()' or explicit cancel() nearby"
+scan_missing '(?:,\s*([\w.]+)\s*:?=\s*)?context\.(?:WithCancel|WithTimeout|WithDeadline)\(' 8 '^\s*(?:defer\s+)?%NAME%\(\)' app
+report 20 "context.WithCancel/WithTimeout/WithDeadline without a nearby call to its cancel function"
 
 # http.NewRequest is excluded: it never returns a body to close.
 scan_missing 'http\.Get\(|http\.Post\(|\.Do\(req|httpClient\.Do\(' 8 'defer.*\.Body\.Close' app pkg
@@ -305,7 +320,7 @@ while IFS= read -r file; do
     fi
 done <<< "$(matched_files)"
 MATCHES="${asymmetric%$'\n'}"
-report 23 "advisory: soft-delete symmetry not statically verifiable; manual review required"
+advise 23 "soft-delete symmetry is not statically verifiable; review the join table"
 
 # ---- Rule #24: no silent numeric narrowing ----------------------------------
 
@@ -313,10 +328,19 @@ report 23 "advisory: soft-delete symmetry not statically verifiable; manual revi
 scan '\b(uint8|uint16|uint32|int8|int16|int32)\(\*' app
 report 24 "narrowing/sign-converting cast on pointer dereference (verify range was validated in rules.go or add explicit bounds check)"
 
-# A nearby ParseUint or comparison with 0 already guarantees the sign.
-scan_missing '\b(uint8|uint16|uint32|uint|uint64)\([a-z][A-Za-z0-9_.]*\)' -6 'ParseUint\(|(<=?|>=?)\s*0\b' app
+# Full width: only the sign can go wrong, so the variable must come from
+# ParseUint or be compared with 0.
+VAR='([a-z][A-Za-z0-9_.]*)'
+scan_missing "\\b(?:uint|uint64)\\(${VAR}\\)" -6 '(?<![\w.])%NAME%(?:\s*,\s*\w+\s*:?=\s*strconv\.ParseUint\(|\s*(?:<=?|>=?)\s*0\b)' app
 drop "$TESTS"
-report 24 "advisory: int→uint cast on a variable (verify source ≥ 0)"
+report 24 "int→uint cast on a variable without a sign check on it (verify source ≥ 0)"
+
+# Narrower types also lose high bits, so the upper bound must be checked too.
+for bits in 8 16 32; do
+    scan_missing "\\buint${bits}\\(${VAR}\\)" -6 "(?<![\\w.])%NAME%\\s*(?:<=?|>=?)\\s*math\\.MaxUint${bits}\\b" app
+    drop "$TESTS"
+    report 24 "narrowing cast to uint${bits} without a math.MaxUint${bits} check on the variable"
+done
 
 # ---- summary ----------------------------------------------------------------
 

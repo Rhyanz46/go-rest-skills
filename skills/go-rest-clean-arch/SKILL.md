@@ -95,7 +95,7 @@ The rules are grouped to make scanning easier; the numbering is global so you ca
 18. **Internal errors stay internal; clients see only `request_id` for 5xx.** Three coupled requirements:
 
     **(a) Request ID propagation.** Every incoming request must carry a `request_id` from the edge through every layer down to the repository:
-    - A `RequestID` middleware (in `pkg/http_middleware/`) reads `X-Request-ID` from the header or generates a new UUID if absent.
+    - A `RequestID` middleware (in `pkg/http_middleware/`) reads `X-Request-ID` from the header, or generates a new UUID if it is absent or contains anything but letters, digits, `.`, `_` and `-`.
     - It writes the ID into both `gin.Context` (for handlers) and the underlying `context.Context` (so `r.repo.GetOne(ctx, ...)` and downstream calls inherit it).
     - It echoes the ID back in `X-Request-ID` response header on every response.
     - A typed key + helpers live in `pkg/common_utils/request_context.go`: `WithRequestID(ctx, id)`, `RequestIDFrom(ctx) string`. Layers below the controller read the ID via `RequestIDFrom(ctx)` for logging, never from `gin.Context` (that would re-introduce the auth-context leak banned by rule #7).
@@ -386,7 +386,7 @@ The rules are grouped to make scanning easier; the numbering is global so you ca
 
     **Tools:**
     - `gosec` (`golangci-lint --enable=gosec`) flags `G115` (integer overflow conversion) — wire into CI alongside `tools/lint.sh`.
-    - The skill's lint script flags the most common narrowing-cast-on-pointer-deref shape (`uint16(*x)`, `int32(*x)`).
+    - The skill's lint script flags the most common shapes: a cast on a pointer dereference (`uint16(*x)`, `int32(*x)`), and an unsigned cast on a variable that was not checked just above.
 
     **Why:** every silent narrowing is a stored data corruption waiting to detonate. The bug is invisible at write (no error, no panic), survives the test suite (you never test priority=-1 because "obviously you wouldn't"), and surfaces months later as "why is this DNS record served with priority 65535?". The validator-side constraint is one line in `rules.go` and it eliminates the entire class.
 25. **Search before you write — never re-implement a function or component that already exists.** Rule #10 bans duplicating the *canonical* cross-cutting helpers (pagination, error mapping, response envelope, timezone). This rule is broader: it bans duplicating **any** function, type, transform, client, or constant when an equivalent already lives in the repo. Two near-identical implementations are worse than one — they drift, fixes land in only one, and the next reader can't tell which is authoritative.
@@ -475,14 +475,14 @@ Lanjut ke layer berikutnya?
 - Wrong casing in `json:` / `form:` tags and route paths (rule #17).
 - Internal errors sent to the client (rule #18).
 - Discarded errors and single-value type assertions (rule #19, heuristic).
-- `context.WithCancel` and friends without `defer cancel()` (rule #20, heuristic).
+- `context.WithCancel` and friends whose cancel function is not called nearby (rule #20, heuristic).
 - Swagger registered without Basic Auth (rule #22).
 - Relations without a declared `OnDelete` policy (rule #23, heuristic).
-- Narrowing casts on dereferenced pointers (rule #24, heuristic).
+- Narrowing casts on dereferenced pointers, and `int → uint*` casts without a check on that variable in the lines above: the sign for `uint`/`uint64`, `math.MaxUintN` for narrower types (rule #24, heuristic).
 
 Exit codes: `0` clean, `1` violations (file:line, grouped by rule), `2` the check could not run. Treat `2` as a failure in CI.
 
-Copy the script into the project as `scripts/lint-arch.sh` and run it through Makefile + CI — [references/bootstrap-new-project.md](references/bootstrap-new-project.md) has the setup. Do not run it as `bash <(curl ...)`: when the download fails, that exits `0` and looks clean. Heuristic checks may have false positives — verify before refactoring.
+Copy the script into the project as `scripts/lint-arch.sh` and run it through Makefile + CI — [references/bootstrap-new-project.md](references/bootstrap-new-project.md) has the setup. Do not run it as `bash <(curl ...)`: when the download fails, that exits `0` and looks clean. Blocks marked `[advisory, ...]` ask for a manual look and do not change the exit code. Heuristic checks may have false positives — verify before refactoring.
 
 ## Pointers, not paraphrases
 

@@ -434,7 +434,10 @@ func (u *remindersUseCase) List(ctx context.Context, ownerID uuid.UUID, req List
     case StatusPast:
         filter.DueAtTo = &now
     case StatusToday:
-        loc, _ := common.LoadLocationOrDefault(req.Timezone)
+        loc, tz := common.LoadLocationOrDefault(req.Timezone)
+        if req.Timezone != "" && tz != req.Timezone {
+            return nil, http.StatusBadRequest, common.NewValidationError("timezone is not a known IANA name")
+        }
         start := common.StartOfDayInTZ(now, loc)
         end := start.AddDate(0, 0, 1)
         filter.DueAtFrom, filter.DueAtTo = &start, &end
@@ -959,6 +962,6 @@ Same template per layer. Don't chain.
 - [ ] All wire formats follow the casing buckets: snake_case JSON keys, kebab-case URL paths/params/query, Pascal-Kebab headers (rule #17)
 - [ ] Every error path uses `common.SendError(c, code, err)`; no direct `c.JSON(...)` for errors (rule #18)
 - [ ] Use_case / repository log lines include `common_utils.RequestIDFrom(ctx)` (rule #18)
-- [ ] `go build ./...` passes; existing tests still green; `make lint-arch` exits 0
+- [ ] `go mod tidy && go build ./...` passes; existing tests still green; `make lint-arch` exits 0
 
 If any box is unchecked, the feature isn't done — fix it before opening the PR.

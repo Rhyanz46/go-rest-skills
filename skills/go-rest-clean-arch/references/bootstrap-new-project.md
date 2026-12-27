@@ -277,20 +277,23 @@ Generates or accepts an `X-Request-ID`, propagates it into `gin.Context` AND `co
 package http_middleware
 
 import (
+    "regexp"
+
     "github.com/<owner>/something-backend/pkg/common_utils"
 
     "github.com/gin-gonic/gin"
     "github.com/google/uuid"
 )
 
-const (
-    requestIDHeader    = "X-Request-ID"
-    maxRequestIDLength = 128 // the value comes from the client and ends up in logs
-)
+const requestIDHeader = "X-Request-ID"
+
+// The value comes from the client and ends up in logs, so spaces, quotes and
+// "=" are refused: they could forge log fields.
+var validRequestID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
 func RequestID(c *gin.Context) {
     id := c.GetHeader(requestIDHeader)
-    if id == "" || len(id) > maxRequestIDLength {
+    if !validRequestID.MatchString(id) {
         id = uuid.NewString()
     }
 
@@ -474,8 +477,10 @@ func HandleGORMError(err error) (int, error) {
 Compile check:
 
 ```bash
-go mod tidy && go build ./...
+go build ./...
 ```
+
+Do not run `go mod tidy` yet: nothing imports the database drivers or `map_validator` so far, so it would remove what Step 2 added.
 
 If this passes, the prerequisite layer is healthy.
 
@@ -873,9 +878,11 @@ Compile + run:
 
 ```bash
 cp .env.example .env
-go build ./... && go run main.go
+go mod tidy && go build ./... && go run main.go
 # expect: "✅ SQLite initialised" + "✅ Migrations complete" + "Server running on <REST_ADDR>"
 ```
+
+`go mod tidy` drops `map_validator` until something imports it. The first feature brings it back: run `go mod tidy` again after adding its `rules.go`.
 
 ---
 

@@ -1446,7 +1446,10 @@ grep -rniE 'func .*(startofday|timezone|location)' app/ pkg/
 ```
 
 ```go
-loc, _ := common.LoadLocationOrDefault(req.Timezone)
+loc, tz := common.LoadLocationOrDefault(req.Timezone)
+if req.Timezone != "" && tz != req.Timezone {
+    return nil, http.StatusBadRequest, common.NewValidationError("timezone is not a known IANA name")
+}
 start := common.StartOfDayInTZ(now, loc)
 ```
 

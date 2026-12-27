@@ -6,28 +6,40 @@ set -u
 LINT="$(cd "$(dirname "$0")" && pwd)/lint.sh"
 WORK=$(mktemp -d) || exit 1
 trap 'rm -rf "$WORK"' EXIT
-fails=0; count=0
+JOBS=4   # cases run in batches of this size; each has its own project directory
+count=0; DIR=""
 
 ok()   { count=$((count + 1)); }
-fail() { count=$((count + 1)); fails=$((fails + 1)); printf 'FAIL %s\n' "$1"; }
+fail() { count=$((count + 1)); printf 'FAIL %s\n' "$1" | tee -a "$WORK/failed"; }
 
-# project <file> : new empty project with stdin written to <file>
+# project <file> : new empty project in $DIR with stdin written to <file>
 project() {
-    rm -rf "$WORK/p"; mkdir -p "$WORK/p/app" "$WORK/p/$(dirname "$1")"
-    cat > "$WORK/p/$1"
+    DIR="$WORK/p$count"; mkdir -p "$DIR/app" "$DIR/$(dirname "$1")"
+    cat > "$DIR/$1"
 }
-lint() { (cd "$WORK/p" && bash "$LINT" 2>&1 </dev/null); }
+lint() { (cd "$1" && bash "$LINT" 2>&1 </dev/null); }
+# next : count the case just started, and let a full batch finish
+next() { count=$((count + 1)); if [[ $((count % JOBS)) -eq 0 ]]; then wait; fi; }
 
 # flags <rule> <file> <text the offending line must contain>  (source on stdin)
 flags() {
     project "$2"
-    if lint | awk -v r="[Rule #$1]" 'index($0,"[Rule #")==1{on=index($0,r)==1;next} on' | grep -qF -- "$3"
-    then ok; else fail "rule #$1 should flag in $2: $3"; fi
+    check_flags "$DIR" "$@" &
+    next
 }
-# passes <file>  (source on stdin)
+check_flags() {
+    lint "$1" | awk -v r="[Rule #$2]" 'index($0,"[Rule #")==1{on=index($0,r)==1;next} on' | grep -qF -- "$4" ||
+        fail "rule #$2 should flag in $3: $4"
+}
+# passes <file> [text the output must contain]  (source on stdin)
 passes() {
     project "$1"
-    local out; if out=$(lint); then ok; else fail "should be clean: $1"; printf '%s\n' "$out"; fi
+    check_passes "$DIR" "$1" "${2:-all clean}" &
+    next
+}
+check_passes() {
+    local out rc; out=$(lint "$1"); rc=$?
+    if [[ $rc -ne 0 ]] || ! grep -qF -- "$3" <<< "$out"; then fail "should be clean: $2"; printf '%s\n' "$out"; fi
 }
 
 UC=app/use_case/x/usecase.go; CT=app/controller/x/controller.go; MD=app/controller/x/models.go
@@ -117,17 +129,44 @@ passes $RT <<'GO'
 	authGroup.GET("/api/template-plan/:user-id", c.List)
 GO
 
+# Loop matching: braces in strings, runes and comments, nested literals in the header.
+flags 11 $UC 'r.xRepo.GetOne'    <<< $'\tfor _, s := range ss {\n\t\ts = strings.TrimSuffix(s, "}") // }\n\t\tif s[0] == \'}\' {\n\t\t\tcontinue\n\t\t}\n\t\tr.xRepo.GetOne(ctx, s)\n\t}'
+flags 11 $UC 'r.xRepo.GetOne'    <<< $'\tfor _, t := range []T{{1}, {2}} {\n\t\tr.xRepo.GetOne(ctx, t)\n\t}'
+flags 11 $UC 'r.xRepo.GetOne'    <<< $'\tfor _, t := range []T{\n\t\t{1},\n\t\t{2},\n\t} {\n\t\tr.xRepo.GetOne(ctx, t)\n\t}'
+passes $UC <<< $'func A() {\n\tfor _, s := range ss {\n\t\tif strings.HasPrefix(s, "{") {\n\t\t\tn++\n\t\t}\n\t}\n\tr.xRepo.List(ctx, f)\n}'
+passes $UC <<< $'func A() {\n\tfor _, t := range []T{{1}, {2}} {\n\t\tn++\n\t}\n\tr.xRepo.List(ctx, f)\n}'
+
+flags 19 $UC 'go func'           <<< $'\tgo func(ctx context.Context) {\n\t\t_ = cache.Warm(ctx)\n\t}(ctx)'
+flags 19 $UC 'go func'           <<< $'\tgo func(ctx context.Context) {\n\t\t_ = cache.Warm(ctx) // ignored: best effort\n\t\t_ = cache.Save(ctx)\n\t}(ctx)'
+flags 19 $UC 'go func'           <<< $'\tgo func(ctx context.Context) {\n\t\t_ = cache.Warm(ctx) // ignored:\n\t}(ctx)'
+passes $UC <<< $'\tgo func(ctx context.Context) {\n\t\t_ = cache.Warm(ctx) // ignored: best effort\n\t}(ctx)'
+
+passes $UC <<< $'\tdbCtx, dbCancel := context.WithTimeout(ctx, d)\n\tdefer dbCancel()'
+flags 20 $UC 'dbCancel'          <<< $'\tdbCtx, dbCancel := context.WithTimeout(ctx, d)\n\tdefer cancel()'
+flags 20 $UC 'WithTimeout'       <<< $'\tctx, _ := context.WithTimeout(ctx, d)'
+
+flags 24 $UC 'uint8(n)'          <<< $'\tn, err := strconv.ParseUint(s, 10, 64)\n\tv := uint8(n)'
+flags 24 $UC 'uint(count)'       <<< $'\tif len(items) > 0 {\n\t\tv = uint(count)\n\t}'
+flags 24 $UC 'uint16(n)'         <<< $'\tif n > math.MaxUint32 {\n\t\treturn\n\t}\n\tv = uint16(n)'
+passes $UC <<< $'\tif n < 0 || n > math.MaxUint16 {\n\t\treturn\n\t}\n\tv = uint16(n)'
+passes $UC <<< $'\tif n < 0 {\n\t\treturn\n\t}\n\tv = uint(n)'
+
+# Advisories are printed but do not fail the lint.
+passes $SC 'advisory, rule #23' <<< $'DeletedAt gorm.DeletedAt\nTags []Tag `gorm:"many2many:x_tags;constraint:OnDelete:CASCADE"`'
+
 # An open, silent stdin must not make the lint wait.
+wait
 project $UC <<< 'package x'
-( cd "$WORK/p" && sleep 20 | { bash "$LINT" >/dev/null 2>&1; echo $? > "$WORK/rc"; } ) &
+( cd "$DIR" && sleep 20 | { bash "$LINT" >/dev/null 2>&1; echo $? > "$WORK/rc"; } ) &
 for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -s "$WORK/rc" ]] && break; sleep 1; done
 if [[ "$(cat "$WORK/rc" 2>/dev/null)" == 0 ]]; then ok; else fail "lint waits on open stdin"; fi
 
 # Without perl the lint must fail loudly, never report clean.
 mkdir "$WORK/bin"
 bash_bin=$(command -v bash)
-( cd "$WORK/p" && PATH="$WORK/bin" "$bash_bin" "$LINT" >/dev/null 2>&1 ); rc=$?
+( cd "$DIR" && PATH="$WORK/bin" "$bash_bin" "$LINT" >/dev/null 2>&1 ); rc=$?
 if [[ $rc -eq 2 ]]; then ok; else fail "missing perl should exit 2, got $rc"; fi
 
+fails=0; if [[ -f "$WORK/failed" ]]; then fails=$(grep -c . "$WORK/failed"); fi
 echo "$((count - fails))/$count passed"
 [[ $fails -eq 0 ]]
