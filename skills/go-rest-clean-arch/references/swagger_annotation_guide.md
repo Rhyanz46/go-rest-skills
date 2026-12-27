@@ -136,7 +136,7 @@ func (c *UserController) GetProfile(ctx *gin.Context) {
 ```go
 // @Tags User
 // @Tags User,Authentication
-// @Tags CDN,Management
+// @Tags Order,Management
 ```
 
 **Best Practices:**
@@ -249,8 +249,8 @@ func (c *UserController) GetProfile(ctx *gin.Context) {
 // @Router /api/v1/users [post]
 // @Router /api/v1/users/{id} [get]
 // @Router /api/v1/users/{id}/profile [put]
-// @Router /api/v1/cdn/{id}/deploy [post]
-// @Router /api/v1/cron/cdn/{id}/delete [post]
+// @Router /api/v1/orders/{id}/fulfil [post]
+// @Router /api/v1/cron/orders/{id}/expire [post]
 ```
 
 **Rules:**
@@ -307,26 +307,26 @@ func (c *UserController) ListUsers(ctx *gin.Context) {
 ### Example 2: Complex Business Operations
 
 ```go
-// DeployCDN godoc
-// @Summary Deploy CDN configuration
-// @Description Triggers deployment of CDN configuration to edge servers.
+// FulfilOrder godoc
+// @Summary Start order fulfilment
+// @Description Starts fulfilment of a paid order.
 // This operation may take several minutes to complete.
-// You can check deployment status using the status endpoint.
-// @Tags CDN
+// You can check fulfilment status using the status endpoint.
+// @Tags Order
 // @Accept json
 // @Produce json
 // @Security BearerAuth
-// @Param id path string true "CDN ID (UUID format)"
-// @Param request body DeployRequest false "Optional deployment parameters"
-// @Success 202 {object} DeploymentResponse "Deployment started"
-// @Success 204 "No Content" "Deployment completed immediately"
-// @Failure 400 {object} map[string]string "Invalid CDN ID or deployment config"
+// @Param id path string true "Order ID (UUID format)"
+// @Param request body FulfilOrderRequest false "Optional fulfilment parameters"
+// @Success 202 {object} FulfilOrderResponse "Fulfilment started"
+// @Success 204 "No Content" "Fulfilment completed immediately"
+// @Failure 400 {object} map[string]string "Invalid order ID or fulfilment parameters"
 // @Failure 401 {object} map[string]string "Unauthorized"
-// @Failure 404 {object} map[string]string "CDN not found"
-// @Failure 409 {object} map[string]string "Deployment already in progress"
+// @Failure 404 {object} map[string]string "Order not found"
+// @Failure 409 {object} map[string]string "Fulfilment already in progress"
 // @Failure 500 {object} map[string]string "Internal server error"
-// @Router /api/v1/cdn/{id}/deploy [post]
-func (c *CDNController) DeployCDN(ctx *gin.Context) {
+// @Router /api/v1/orders/{id}/fulfil [post]
+func (c *OrderController) FulfilOrder(ctx *gin.Context) {
     // HTTP handler implementation only
 }
 ```
@@ -384,12 +384,15 @@ func (c *AuthController) Login(ctx *gin.Context) {
 
 ```go
 // Define structs for request/response to generate proper schema
-// These structs do NOT need Swagger annotations
+// These structs do NOT need Swagger annotations.
+// The tags below only feed the generated docs. Runtime validation is done by
+// map_validator (hard rule #3): never add `binding:` tags, and keep these
+// constraints in step with the rules in the controller.
 type CreateUserRequest struct {
-    Email    string `json:"email" binding:"required,email" example:"user@example.com"`
-    Name     string `json:"name" binding:"required,min=2,max=100" example:"John Doe"`
-    Password string `json:"password" binding:"required,min=8" example:"SecurePass123!"`
-    Role     string `json:"role" binding:"required" example:"user" enum:"user,admin"`
+    Email    string `json:"email" validate:"required" format:"email" example:"user@example.com"`
+    Name     string `json:"name" validate:"required" minLength:"2" maxLength:"100" example:"John Doe"`
+    Password string `json:"password" validate:"required" minLength:"8" example:"<your-password>"`
+    Role     string `json:"role" validate:"required" enums:"user,admin" example:"user"`
 }
 
 type UserResponse struct {
@@ -424,10 +427,10 @@ type ValidationErrorResponse struct {
 
 ```bash
 # Initialize swagger in the project
-swag init -g cmd/main.go -o docs
+swag init -g main.go -o docs
 
 # Or with custom options
-swag init -g cmd/main.go \
+swag init -g main.go \
     -o docs \
     --parseDependency \
     --parseInternal \
@@ -440,10 +443,6 @@ swag init -g cmd/main.go \
 package main
 
 import (
-    "github.com/gin-gonic/gin"
-    swaggerFiles "github.com/swaggo/files"
-    ginSwagger "github.com/swaggo/gin-swagger"
-
     _ "github.com/your-org/your-service/docs" // Import generated docs
 )
 
@@ -459,8 +458,7 @@ import (
 // @license.name MIT
 // @license.url https://opensource.org/licenses/MIT
 
-// @host api.cdn.example.com
-// @BasePath /api/v1
+// @BasePath /
 // @schemes https http
 
 // @securityDefinitions.apikey BearerAuth
@@ -474,27 +472,56 @@ import (
 // @description API key for service-to-service authentication
 
 func main() {
-    r := gin.Default()
-
-    // Setup routes here...
-    setupRoutes(r)
-
-    // Add Swagger UI route
-    r.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
-
-    r.Run(":8080")
+    // Router, middleware, and server setup: see bootstrap-new-project.md.
 }
 ```
 
-### 3. Regenerating Documentation
+Leave `@host` out: the UI then uses the host it is served from, so no environment-specific domain is baked into the docs. `@BasePath` is `/` because every `@Router` line already carries the full `/api/v1/...` path.
+
+### 3. Serving the Swagger UI
+
+Never register `/swagger/*any` directly on the engine. The UI sits behind Basic Auth and is not registered at all when the credentials are missing (hard rule #22):
+
+```go
+// routes/routes.go
+import (
+    "log"
+
+    "github.com/gin-gonic/gin"
+    swaggerFiles "github.com/swaggo/files"
+    ginSwagger "github.com/swaggo/gin-swagger"
+
+    "github.com/your-org/your-service/config"
+)
+
+func setupSwagger(r *gin.Engine) {
+    user := config.APP.Rest.SwaggerUser
+    pass := config.APP.Rest.SwaggerPassword
+    if user == "" || pass == "" {
+        log.Println("swagger disabled (SWAGGER_USER / SWAGGER_PASSWORD not set)")
+        return // route never registered, so /swagger/* returns 404
+    }
+    swag := r.Group("/swagger", gin.BasicAuth(gin.Accounts{user: pass}))
+    swag.GET("/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
+    log.Println("swagger enabled at /swagger (basic auth required)")
+}
+```
+
+Call `setupSwagger(r)` once from `SetupRoutes`.
+
+### 4. Regenerating Documentation
 
 ```bash
 # Always run this command after adding/modifying Swagger annotations
-swag init -g cmd/main.go -o docs
+swag init -g main.go -o docs
+```
 
-# Or create a Makefile target
-make swagger:
-    swag init -g cmd/main.go -o docs
+Or add a Makefile target (recipe lines must start with a tab):
+
+```makefile
+.PHONY: swagger
+swagger:
+	swag init -g main.go -o docs
 ```
 
 ## ✅ Best Practices
