@@ -99,7 +99,7 @@ The fields might be identical today. They will diverge in 6 months. Keep them se
 
 ```go
 // app/use_case/friend_use_case/usecase.go
-import "planner-backend/database/schemas"   // ← violates rule #4
+import "github.com/<owner>/something-backend/database/schemas"   // ← violates rule #4
 
 func (r *friendUseCase) Accept(...) {
     var f schemas.Friendship                 // GORM model in domain logic
@@ -122,7 +122,7 @@ type Friendship struct {                     // domain-level, no GORM tags
 // schema → domain transform stays inside the repository package.
 
 // app/use_case/friend_use_case/usecase.go
-import "planner-backend/app/repository/friends_repository"   // OK
+import "github.com/<owner>/something-backend/app/repository/friends_repository"   // OK
 // no schemas import anywhere
 ```
 
@@ -180,9 +180,12 @@ Symptom: use_case unit tests need a fake `*gin.Context`. Repository tests need i
 ```go
 // controller
 func (ctrl *trackController) GetTracks(c *gin.Context) {
-    userID, _ := common.GetUserIDFromContext(c)        // <-- only place this happens
-    userUUID, _ := uuid.Parse(userID.(string))
-    resp, code, err := ctrl.trackUseCase.ListMyTracks(c.Request.Context(), userUUID)
+    userID, err := common.GetUserIDFromContext(c)      // <-- only place this happens
+    if err != nil {
+        common.SendError(c, http.StatusUnauthorized, err)
+        return
+    }
+    resp, code, err := ctrl.trackUseCase.ListMyTracks(c.Request.Context(), userID)
     // ...
 }
 
@@ -745,7 +748,7 @@ If the side-effect is truly fire-and-forget (idempotent retry, low-stakes hint),
 
 ```go
 userIDStr := userID.(string)         // panics on type mismatch
-ownerID := uuid.Parse(userIDStr).(uuid.UUID)
+ownerID, _ := uuid.Parse(userIDStr)  // and the parse error is dropped
 ```
 
 A handful of these will eventually panic in production on a malformed JWT.
@@ -1171,7 +1174,11 @@ type DailyTrack struct {
 
 // repo
 func (r *trackRepository) Delete(ctx context.Context, filter TrackFilter) (int, error) {
-    return r.db.WithContext(ctx).Where("id = ?", *filter.Id).Delete(&schemas.DailyTrack{}).Error
+    err := r.db.WithContext(ctx).Where("id = ?", *filter.Id).Delete(&schemas.DailyTrack{}).Error
+    if err != nil {
+        return common.HandleGORMError(err)
+    }
+    return http.StatusOK, nil
 }
 ```
 
@@ -1213,21 +1220,34 @@ type RecurringApplicationLog struct {
     TemplatePlan   TemplatePlan `gorm:"foreignKey:TemplatePlanID;constraint:OnDelete:CASCADE"`
 }
 
-// Option (b): explicit cleanup in use_case (transactional).
-func (r *templatePlanUseCase) DeleteTemplate(ctx context.Context, id uint, ownerID uuid.UUID) (int, error) {
-    return r.repo.WithTx(ctx, func(tx *gorm.DB) (int, error) {
-        if err := tx.Where("template_plan_id = ?", id).Delete(&schemas.RecurringApplicationLog{}).Error; err != nil {
-            return http.StatusInternalServerError, err
+// Option (b): explicit cleanup, in one repository method that owns the transaction.
+// The use_case calls it and never sees *gorm.DB or schemas (rule #4).
+func (r *templatePlanRepository) DeleteWithLogs(ctx context.Context, filter TemplatePlanFilter) (int, error) {
+    if filter.Id == nil || filter.OwnerUserID == nil {
+        return http.StatusBadRequest, errors.New("id and owner are required")
+    }
+    err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+        // Ownership first: another user's ID must not delete any log.
+        var plan schemas.TemplatePlan
+        if err := tx.Where("id = ? AND owner_user_id = ?", *filter.Id, *filter.OwnerUserID).First(&plan).Error; err != nil {
+            return err
         }
-        if err := tx.Where("id = ? AND owner_user_id = ?", id, ownerID).Delete(&schemas.TemplatePlan{}).Error; err != nil {
-            return http.StatusInternalServerError, err
+        if err := tx.Where("template_plan_id = ?", plan.ID).Delete(&schemas.RecurringApplicationLog{}).Error; err != nil {
+            return err
         }
-        return http.StatusOK, nil
+        return tx.Delete(&plan).Error
     })
+    if err != nil {
+        return common.HandleGORMError(err)
+    }
+    return http.StatusOK, nil
 }
 
-// Option (c): refuse with 409 if there are dependent rows.
-count, _, _ := r.repo.CountLogs(ctx, RecurringApplicationLogFilter{TemplatePlanID: &id})
+// Option (c): the use_case refuses with 409 while dependent rows exist.
+count, code, err := u.deps.ApplicationLogsRepo.Count(ctx, ApplicationLogFilter{TemplatePlanID: &id})
+if err != nil {
+    return code, common.RepositoryErrorToDomain(code, err)
+}
 if count > 0 {
     return http.StatusConflict, fmt.Errorf("cannot delete: %d application log(s) still reference this template", count)
 }
@@ -1272,20 +1292,19 @@ When account-service has deleted the user (404), our code returns 500 to the cal
 ### ✅ Benar — tolerate the 404, log, render gracefully; reconcile periodically
 
 ```go
-profile, err := r.accountClient.GetProfile(ctx, friend.UserID)
-if err != nil {
-    if errors.Is(err, accountclient.ErrUserNotFound) {
-        log.Printf("[friends.enrich] request_id=%s user_id=%s err=user_not_found",
-            common_utils.RequestIDFrom(ctx), friend.UserID)
-        friend.Username = "user_unknown"             // or filter out — product call
-        return nil
+// enrichFriend never fails the list: a missing profile is a display problem.
+func (u *friendUseCase) enrichFriend(ctx context.Context, friend *FriendResponse) {
+    profile, err := u.accountClient.GetProfile(ctx, friend.UserID)
+    if err != nil {
+        log.Printf("[friends.enrich] request_id=%s user_id=%s err=%v",
+            common_utils.RequestIDFrom(ctx), friend.UserID, err)
+        if errors.Is(err, accountclient.ErrUserNotFound) {
+            friend.Username = "user_unknown"         // or filter out — product call
+        }
+        return
     }
-    log.Printf("[friends.enrich] request_id=%s user_id=%s err=%v",
-        common_utils.RequestIDFrom(ctx), friend.UserID, err)
-    return nil                                       // tolerate transient errors too
+    friend.Username = profile.Username
 }
-friend.Username = profile.Username
-return nil
 ```
 
 Then run a **periodic reconciliation** (cron, `x-auth-cron`-style endpoint, or external scheduler) that batches all referenced UUIDs, asks account-service which still exist, and soft-deletes (or hard-deletes per policy) local rows pointing at gone users. Without it, deleted users live forever in your DB as ghost references.
@@ -1297,7 +1316,7 @@ Then run a **periodic reconciliation** (cron, `x-auth-cron`-style endpoint, or e
 | 1 | Listed every table that references the new/changed table (FK or logical). |
 | 2 | Each reference has a documented policy: CASCADE / explicit / refuse-409. |
 | 3 | If CASCADE: GORM tag `constraint:OnDelete:CASCADE` present on the schema. |
-| 4 | If explicit: use_case wraps both deletes in one transaction (rule #20). |
+| 4 | If explicit: one repository method does both deletes in one transaction (rule #20). |
 | 5 | If refuse: controller returns 409 with a message naming what blocks the delete. |
 | 6 | Integration test: create parent + child, run delete path, assert no orphans. |
 | 7 | External-service refs: tolerate 404 on enrichment + reconciliation job exists. |
@@ -1402,6 +1421,42 @@ Subtraction across `uint64` is the silent-corruption variant. If the result coul
 
 ---
 
+## R. Writing what already exists (rule #25)
+
+### ❌ Salah — a second copy of a shared helper
+
+```go
+// app/use_case/invoice_use_case/usecase.go
+func startOfDay(t time.Time, tz string) time.Time {   // common.StartOfDayInTZ already does this
+    loc, err := time.LoadLocation(tz)
+    if err != nil {
+        loc = time.Local                              // and this copy falls back differently
+    }
+    y, m, d := t.In(loc).Date()
+    return time.Date(y, m, d, 0, 0, 0, 0, loc)
+}
+```
+
+It works today. The two copies already disagree on an unknown timezone, and the next fix will reach only one of them.
+
+### ✅ Benar — search first, then reuse
+
+```bash
+grep -rniE 'func .*(startofday|timezone|location)' app/ pkg/
+```
+
+```go
+loc, tz := common.LoadLocationOrDefault(req.Timezone)
+if req.Timezone != "" && tz != req.Timezone {
+    return nil, http.StatusBadRequest, common.NewValidationError("timezone is not a known IANA name")
+}
+start := common.StartOfDayInTZ(now, loc)
+```
+
+Close but not exact? Extend the existing helper. Needed by a second feature? Move it to `pkg/` or `app/*/common/`. Request, domain and schema structs that look alike in different layers are **not** duplication (rule #6).
+
+---
+
 ## Summary — when in doubt
 
 | Smell | Probably violates | Read |
@@ -1437,3 +1492,4 @@ Subtraction across `uint64` is the silent-corruption variant. If the result coul
 | External-service 404 crashes list endpoint | Orphan prevention (#23) | Section P |
 | `uint16(*req.X)` / `int32(longInt64)` without prior range check | Numeric narrowing (#24) | Section Q |
 | Subtraction on `uint*` that can go negative | Numeric narrowing (#24) | Section Q |
+| A helper that "feels familiar", or a second copy of one | Search before you write (#25) | Section R |

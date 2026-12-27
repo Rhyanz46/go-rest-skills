@@ -11,10 +11,16 @@ The output is a project that:
 
 ## Step 0 — Prerequisites
 
-- Go ≥ 1.22 installed.
+- Go ≥ 1.22 installed, plus a C compiler (the SQLite driver uses cgo).
 - Git configured locally with the right author for commits.
 - Decide on a module path: `github.com/<owner>/<repo-name>` (e.g. `github.com/rhyanz46/something-backend`).
-- Decide which version of the skill to pin. Recommended: latest stable tag (e.g. `v0.2.0`).
+- Decide which version of the skill to pin. Recommended: the latest tag. Look it up instead of guessing:
+
+  ```bash
+  git ls-remote --tags --refs --sort=-v:refname https://github.com/Rhyanz46/go-rest-skills 'v*' | head -1
+  ```
+
+  Wherever this guide says `<tag>`, put that version.
 
 ---
 
@@ -44,6 +50,7 @@ Add `.gitignore`:
 
 # Env
 .env
+!.env.example
 ```
 
 ---
@@ -60,15 +67,9 @@ go get gorm.io/driver/sqlite
 go get github.com/google/uuid
 go get github.com/joho/godotenv
 go get github.com/Rhyanz46/go-map-validator/map_validator
-go get golang.org/x/sync/errgroup
 ```
 
-Optional but recommended:
-
-```bash
-go get github.com/swaggo/swag/cmd/swag
-go get github.com/swaggo/gin-swagger
-```
+Swagger and `golang.org/x/sync/errgroup` come later, with the first feature that needs them.
 
 ---
 
@@ -80,7 +81,6 @@ mkdir -p \
   database/schemas \
   pkg/paginate_utils \
   pkg/http_middleware \
-  pkg/auth_utils \
   pkg/common_utils \
   app/controller/common \
   app/use_case/common \
@@ -88,7 +88,7 @@ mkdir -p \
   routes
 ```
 
-Empty Go packages will fail to build — Step 4 fills them.
+Go ignores directories without `.go` files; Step 4 fills them. SQLite's `data/` directory is created at start-up.
 
 ---
 
@@ -98,15 +98,33 @@ These packages are **prerequisites** for the skill's hard rules. Without them, r
 
 ### `pkg/paginate_utils/`
 
-Three files — see `references/app_package.md` Appendix A for full source. Minimum shape:
-
 ```go
 // pkg/paginate_utils/models.go
 package paginate_utils
 
+const (
+    DefaultPage  = 1
+    DefaultLimit = 20
+    MaxLimit     = 100
+)
+
 type PaginateData struct {
     Page  int
     Limit int
+}
+
+// Normalized returns a copy with page and limit forced into the allowed range.
+func (p PaginateData) Normalized() PaginateData {
+    if p.Page < 1 {
+        p.Page = DefaultPage
+    }
+    if p.Limit < 1 {
+        p.Limit = DefaultLimit
+    }
+    if p.Limit > MaxLimit {
+        p.Limit = MaxLimit
+    }
+    return p
 }
 
 type Pagination struct {
@@ -122,11 +140,16 @@ func NewPagination(p *PaginateData, total int64) *Pagination {
     if p == nil {
         return nil
     }
-    pages := total / int64(p.Limit)
-    if total%int64(p.Limit) != 0 { pages++ }
+    n := p.Normalized()
+    limit := int64(n.Limit)
+    pages := (total + limit - 1) / limit
     return &Pagination{
-        Page: p.Page, Limit: p.Limit, Total: total, TotalPages: pages,
-        HasNext: int64(p.Page) < pages, HasPrev: p.Page > 1,
+        Page:       n.Page,
+        Limit:      n.Limit,
+        Total:      total,
+        TotalPages: pages,
+        HasNext:    int64(n.Page) < pages,
+        HasPrev:    n.Page > 1,
     }
 }
 ```
@@ -137,13 +160,14 @@ package paginate_utils
 
 import "gorm.io/gorm"
 
+// Paginate is a GORM scope. A nil PaginateData means "no pagination".
 func Paginate(p *PaginateData) func(db *gorm.DB) *gorm.DB {
     return func(db *gorm.DB) *gorm.DB {
-        if p == nil { return db }
-        if p.Page < 1 { p.Page = 1 }
-        if p.Limit < 1 { p.Limit = 20 }
-        if p.Limit > 100 { p.Limit = 100 }
-        return db.Offset((p.Page - 1) * p.Limit).Limit(p.Limit)
+        if p == nil {
+            return db
+        }
+        n := p.Normalized()
+        return db.Offset((n.Page - 1) * n.Limit).Limit(n.Limit)
     }
 }
 ```
@@ -156,38 +180,49 @@ package common
 
 import (
     "errors"
-    "net/http"
+    "fmt"
 )
 
+// RepositoryErrorToDomain is the one place to translate repository errors
+// into domain errors. It passes them through until a project needs more.
 func RepositoryErrorToDomain(statusCode int, err error) error {
-    if err == nil { return nil }
     return err
 }
 
-func NewValidationError(msg string) error      { return errors.New(msg) }
-func NewDomainError(code, msg string) error    { return errors.New(code + ": " + msg) }
-func WrapError(err error, code, msg string) error {
-    return errors.New(code + ": " + msg + ": " + err.Error())
-}
+func NewValidationError(msg string) error { return errors.New(msg) }
 
-const StatusOK                  = http.StatusOK
-const StatusBadRequest          = http.StatusBadRequest
-const StatusInternalServerError = http.StatusInternalServerError
+func NewDomainError(code, msg string) error { return fmt.Errorf("%s: %s", code, msg) }
+
+// WrapError keeps the original error reachable through errors.Is / errors.As.
+func WrapError(err error, code, msg string) error {
+    return fmt.Errorf("%s: %s: %w", code, msg, err)
+}
 ```
 
 ```go
 // app/use_case/common/timezone.go
 package common
 
-import "time"
+import (
+    "time"
+    _ "time/tzdata" // embeds the zone database, so slim containers work too
+)
 
 const DefaultTimezone = "Asia/Jakarta"
 
+// LoadLocationOrDefault falls back to DefaultTimezone, and to UTC if even that
+// cannot be loaded. It never returns a nil location. The returned name says which
+// zone is in use: compare it with tz when the caller must know about a fallback.
 func LoadLocationOrDefault(tz string) (*time.Location, string) {
     if tz != "" {
-        if loc, err := time.LoadLocation(tz); err == nil { return loc, tz }
+        if loc, err := time.LoadLocation(tz); err == nil {
+            return loc, tz
+        }
     }
-    loc, _ := time.LoadLocation(DefaultTimezone)
+    loc, err := time.LoadLocation(DefaultTimezone)
+    if err != nil {
+        return time.UTC, time.UTC.String()
+    }
     return loc, DefaultTimezone
 }
 
@@ -196,8 +231,7 @@ func ReinterpretDateInTZ(date time.Time, loc *time.Location) time.Time {
 }
 
 func StartOfDayInTZ(t time.Time, loc *time.Location) time.Time {
-    d := t.In(loc)
-    return time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, loc)
+    return ReinterpretDateInTZ(t.In(loc), loc)
 }
 
 func EndOfDayInTZ(t time.Time, loc *time.Location) time.Time {
@@ -211,6 +245,7 @@ func EndOfDayInTZ(t time.Time, loc *time.Location) time.Time {
 The request_id key + helpers used by every layer to read the current request ID from `context.Context` (rule #18 part a). Lives in `pkg/common_utils/` so use_case/repository can import it without pulling gin.
 
 ```go
+// pkg/common_utils/request_context.go
 package common_utils
 
 import "context"
@@ -223,9 +258,13 @@ func WithRequestID(ctx context.Context, id string) context.Context {
     return context.WithValue(ctx, RequestIDKey, id)
 }
 
+// RequestIDFrom returns "" when the context carries no request ID.
 func RequestIDFrom(ctx context.Context) string {
-    v, _ := ctx.Value(RequestIDKey).(string)
-    return v
+    id, ok := ctx.Value(RequestIDKey).(string)
+    if !ok {
+        return ""
+    }
+    return id
 }
 ```
 
@@ -234,26 +273,60 @@ func RequestIDFrom(ctx context.Context) string {
 Generates or accepts an `X-Request-ID`, propagates it into `gin.Context` AND `context.Context`, echoes it in the response header. Wire this **before** any other middleware (auth, logging, etc.) so logs from middleware errors still carry the ID.
 
 ```go
+// pkg/http_middleware/request_id.go
 package http_middleware
 
 import (
+    "regexp"
+
     "github.com/<owner>/something-backend/pkg/common_utils"
 
     "github.com/gin-gonic/gin"
     "github.com/google/uuid"
 )
 
+const requestIDHeader = "X-Request-ID"
+
+// The value comes from the client and ends up in logs, so spaces, quotes and
+// "=" are refused: they could forge log fields.
+var validRequestID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
 func RequestID(c *gin.Context) {
-    id := c.GetHeader("X-Request-ID")
-    if id == "" {
+    id := c.GetHeader(requestIDHeader)
+    if !validRequestID.MatchString(id) {
         id = uuid.NewString()
     }
 
-    c.Header("X-Request-ID", id)
+    c.Header(requestIDHeader, id)
     c.Set("request_id", id)
     c.Request = c.Request.WithContext(common_utils.WithRequestID(c.Request.Context(), id))
 
     c.Next()
+}
+```
+
+### `pkg/http_middleware/access_log.go`
+
+```go
+// pkg/http_middleware/access_log.go
+package http_middleware
+
+import (
+    "log"
+    "time"
+
+    "github.com/gin-gonic/gin"
+)
+
+// AccessLog logs the path without its query string: query values can be personal data.
+func AccessLog(c *gin.Context) {
+    start := time.Now()
+    path := c.Request.URL.Path
+
+    c.Next()
+
+    log.Printf("request_id=%s method=%s path=%q status=%d latency=%s",
+        c.GetString("request_id"), c.Request.Method, path, c.Writer.Status(), time.Since(start))
 }
 ```
 
@@ -262,12 +335,17 @@ func RequestID(c *gin.Context) {
 `SendError` is the single chokepoint for error responses. It does the **5xx sanitization** automatically (rule #18 part b) and **logs the original error** with the request ID (part c). Controllers never call `c.JSON(...)` for errors directly.
 
 ```go
+// app/controller/common/response.go
 package common
 
 import (
+    "errors"
+    "fmt"
     "log"
+    "net/http"
 
     "github.com/gin-gonic/gin"
+    "github.com/google/uuid"
 )
 
 type SuccessResponse struct {
@@ -298,10 +376,9 @@ func SendSuccess(c *gin.Context, statusCode int, data interface{}) {
 func SendError(c *gin.Context, statusCode int, err error) {
     requestID := c.GetString("request_id")
 
-    if statusCode >= 500 {
-        userID, _ := c.Get(CtxKeyUserID)
-        log.Printf("[5xx] request_id=%s method=%s path=%s user_id=%v err=%v",
-            requestID, c.Request.Method, c.Request.URL.Path, userID, err)
+    if statusCode >= http.StatusInternalServerError {
+        log.Printf("[5xx] request_id=%s method=%s path=%q user_id=%v err=%v",
+            requestID, c.Request.Method, c.Request.URL.Path, c.Value(CtxKeyUserID), err)
         c.JSON(statusCode, ErrorResponse{
             Success: false, Message: "internal server error", RequestID: requestID,
         })
@@ -317,14 +394,66 @@ func SendError(c *gin.Context, statusCode int, err error) {
     })
 }
 
-func GetUserIDFromContext(c *gin.Context) (interface{}, bool) {
-    return c.Get(CtxKeyUserID)
+// HandlePanic is the callback for gin.CustomRecovery: a panic gets the same
+// sanitized envelope as any other 5xx.
+func HandlePanic(c *gin.Context, recovered any) {
+    SendError(c, http.StatusInternalServerError, fmt.Errorf("panic: %v", recovered))
+    c.Abort()
+}
+
+// GetUserIDFromContext returns the authenticated user's ID as set by the auth
+// middleware. An error means the request must be answered with 401.
+func GetUserIDFromContext(c *gin.Context) (uuid.UUID, error) {
+    switch id := c.Value(CtxKeyUserID).(type) {
+    case uuid.UUID:
+        return id, nil
+    case string:
+        parsed, err := uuid.Parse(id)
+        if err != nil {
+            return uuid.Nil, errors.New("unauthenticated")
+        }
+        return parsed, nil
+    default:
+        return uuid.Nil, errors.New("unauthenticated")
+    }
+}
+```
+
+### `app/controller/common/pagination.go`
+
+```go
+// app/controller/common/pagination.go
+package common
+
+import (
+    "errors"
+
+    "github.com/<owner>/something-backend/pkg/paginate_utils"
+
+    "github.com/gin-gonic/gin"
+)
+
+type paginationQuery struct {
+    Page     int `form:"page"`
+    PageSize int `form:"page-size"`
+}
+
+// GetPaginate reads ?page= and ?page-size=. Missing or out-of-range numbers are
+// normalized by paginate_utils; anything that is not a number is an error (400).
+func GetPaginate(c *gin.Context) (*paginate_utils.PaginateData, error) {
+    var q paginationQuery
+    if err := c.ShouldBindQuery(&q); err != nil {
+        return nil, errors.New("page and page-size must be numbers")
+    }
+    p := paginate_utils.PaginateData{Page: q.Page, Limit: q.PageSize}.Normalized()
+    return &p, nil
 }
 ```
 
 ### `app/repository/common/error_helpers.go`
 
 ```go
+// app/repository/common/error_helpers.go
 package common
 
 import (
@@ -335,7 +464,9 @@ import (
 )
 
 func HandleGORMError(err error) (int, error) {
-    if err == nil { return http.StatusOK, nil }
+    if err == nil {
+        return http.StatusOK, nil
+    }
     if errors.Is(err, gorm.ErrRecordNotFound) {
         return http.StatusNotFound, errors.New("not found")
     }
@@ -349,11 +480,111 @@ Compile check:
 go build ./...
 ```
 
+Do not run `go mod tidy` yet: nothing imports the database drivers or `map_validator` so far, so it would remove what Step 2 added.
+
 If this passes, the prerequisite layer is healthy.
 
 ---
 
-## Step 5 — Database bootstrap
+## Step 5 — Configuration and database
+
+Everything that differs per environment (addresses, credentials, paths) comes from the environment. The code holds no fallback values: a missing variable stops the start-up with its name in the error.
+
+```go
+// config/config.go
+package config
+
+import (
+    "fmt"
+    "os"
+    "strings"
+)
+
+type RestConfig struct {
+    Addr            string
+    SwaggerUser     string // optional: Swagger stays off unless both are set (rule #22)
+    SwaggerPassword string
+}
+
+type DatabaseConfig struct {
+    SQLitePath string // used when Host is empty
+    Host       string
+    Port       string
+    User       string
+    Password   string
+    Name       string
+    SSLMode    string
+}
+
+type AppConfig struct {
+    Rest     RestConfig
+    Database DatabaseConfig
+}
+
+// APP is filled once by Load and only read afterwards.
+var APP AppConfig
+
+// Load reads the environment into APP. There are no fallback values: a missing
+// variable stops the start-up and is named in the error.
+func Load() error {
+    var missing []string
+    required := func(key string) string {
+        value := os.Getenv(key)
+        if value == "" {
+            missing = append(missing, key)
+        }
+        return value
+    }
+
+    cfg := AppConfig{
+        Rest: RestConfig{
+            Addr:            required("REST_ADDR"),
+            SwaggerUser:     os.Getenv("SWAGGER_USER"),
+            SwaggerPassword: os.Getenv("SWAGGER_PASSWORD"),
+        },
+    }
+    if host := os.Getenv("DB_HOST"); host != "" {
+        cfg.Database = DatabaseConfig{
+            Host:     host,
+            Port:     required("DB_PORT"),
+            User:     required("DB_USER"),
+            Password: required("DB_PASSWORD"),
+            Name:     required("DB_NAME"),
+            SSLMode:  required("DB_SSLMODE"),
+        }
+    } else {
+        cfg.Database.SQLitePath = required("SQLITE_PATH")
+    }
+
+    if len(missing) > 0 {
+        return fmt.Errorf("missing environment variables: %s", strings.Join(missing, ", "))
+    }
+    APP = cfg
+    return nil
+}
+```
+
+Commit an `.env.example` that names every variable, and keep the real `.env` out of git:
+
+```bash
+# Copy to .env for local work. .env is gitignored; never commit real values.
+REST_ADDR=127.0.0.1:7281
+
+# Local development: SQLite. Used only when DB_HOST is empty.
+SQLITE_PATH=data/app.db
+
+# PostgreSQL: set all of these.
+DB_HOST=
+DB_PORT=
+DB_USER=
+DB_PASSWORD=
+DB_NAME=
+DB_SSLMODE=
+
+# Swagger UI stays off unless both are set (rule #22).
+SWAGGER_USER=
+SWAGGER_PASSWORD=
+```
 
 ```go
 // database/database.go
@@ -363,28 +594,74 @@ import (
     "errors"
     "fmt"
     "log"
+    "net"
+    "net/url"
     "os"
+    "path/filepath"
+    "time"
+
+    "github.com/<owner>/something-backend/config"
 
     "gorm.io/driver/postgres"
     "gorm.io/driver/sqlite"
     "gorm.io/gorm"
+    "gorm.io/gorm/logger"
+)
+
+const (
+    dataDirPerm        = 0o750
+    slowQueryThreshold = 200 * time.Millisecond
 )
 
 var DB *gorm.DB
 
-func InitDatabase() error {
-    if os.Getenv("DB_HOST") == "" {
-        d, err := gorm.Open(sqlite.Open("data/app.db"), &gorm.Config{})
-        if err != nil { return err }
-        DB = d
-        log.Println("✅ SQLite initialised")
-        return nil
+func InitDatabase(cfg config.DatabaseConfig) error {
+    if cfg.Host == "" {
+        return openSQLite(cfg.SQLitePath)
     }
-    dsn := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
-        os.Getenv("DB_HOST"), os.Getenv("DB_PORT"),
-        os.Getenv("DB_USER"), os.Getenv("DB_PASSWORD"), os.Getenv("DB_NAME"))
-    d, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
-    if err != nil { return err }
+    return openPostgres(cfg)
+}
+
+func gormConfig() *gorm.Config {
+    return &gorm.Config{
+        // CreatedAt / UpdatedAt in UTC (rule #13).
+        NowFunc: func() time.Time { return time.Now().UTC() },
+        Logger: logger.New(log.Default(), logger.Config{
+            SlowThreshold:             slowQueryThreshold,
+            LogLevel:                  logger.Warn,
+            IgnoreRecordNotFoundError: true, // an expected 404, not an error
+            ParameterizedQueries:      true, // keep query values (personal data) out of the logs
+        }),
+    }
+}
+
+func openSQLite(path string) error {
+    if err := os.MkdirAll(filepath.Dir(path), dataDirPerm); err != nil {
+        return fmt.Errorf("create sqlite directory: %w", err)
+    }
+    // SQLite ignores foreign keys unless asked, which would hide cascade bugs (rule #23).
+    d, err := gorm.Open(sqlite.Open(path+"?_foreign_keys=on"), gormConfig())
+    if err != nil {
+        return fmt.Errorf("open sqlite: %w", err)
+    }
+    DB = d
+    log.Println("✅ SQLite initialised")
+    return nil
+}
+
+func openPostgres(cfg config.DatabaseConfig) error {
+    // url.URL escapes special characters in the password.
+    dsn := url.URL{
+        Scheme:   "postgres",
+        User:     url.UserPassword(cfg.User, cfg.Password),
+        Host:     net.JoinHostPort(cfg.Host, cfg.Port),
+        Path:     cfg.Name,
+        RawQuery: url.Values{"sslmode": {cfg.SSLMode}}.Encode(),
+    }
+    d, err := gorm.Open(postgres.Open(dsn.String()), gormConfig())
+    if err != nil {
+        return fmt.Errorf("open postgres: %w", err)
+    }
     DB = d
     log.Println("✅ PostgreSQL initialised")
     return nil
@@ -393,12 +670,16 @@ func InitDatabase() error {
 func GetDB() *gorm.DB { return DB }
 
 func AutoMigrate() error {
-    if DB == nil { return errors.New("database not initialized") }
+    if DB == nil {
+        return errors.New("database not initialized")
+    }
     log.Println("🔄 Running database migrations...")
     models := []interface{}{
         // schemas registered here as features are added
     }
-    if err := DB.AutoMigrate(models...); err != nil { return err }
+    if err := DB.AutoMigrate(models...); err != nil {
+        return fmt.Errorf("auto migrate: %w", err)
+    }
     log.Println("✅ Migrations complete")
     return nil
 }
@@ -416,6 +697,7 @@ package repository
 
 import (
     "context"
+
     "gorm.io/gorm"
 )
 
@@ -424,11 +706,13 @@ type Repositories struct {
 }
 
 func NewRepositories(db *gorm.DB) *Repositories {
-    _ = &databaseConnection{db: db}
+    conn := &databaseConnection{db: db}
+    _ = conn // remove once the first repository takes it as its DB dependency
     return &Repositories{}
 }
 
 type databaseConnection struct{ db *gorm.DB }
+
 func (d *databaseConnection) WithContext(ctx context.Context) *gorm.DB {
     return d.db.WithContext(ctx)
 }
@@ -445,7 +729,6 @@ type UseCases struct {
 }
 
 func NewUseCase(repos *repository.Repositories) *UseCases {
-    _ = repos
     return &UseCases{}
 }
 ```
@@ -461,7 +744,6 @@ type Controllers struct {
 }
 
 func NewControllers(useCases *use_case.UseCases) *Controllers {
-    _ = useCases
     return &Controllers{}
 }
 ```
@@ -477,10 +759,8 @@ func NewControllers(useCases *use_case.UseCases) *Controllers {
 package routes
 
 import (
-    "log"
-    "os"
-
     "github.com/<owner>/something-backend/app/controller"
+    "github.com/<owner>/something-backend/app/controller/common"
     "github.com/<owner>/something-backend/pkg/http_middleware"
 
     "github.com/gin-gonic/gin"
@@ -491,63 +771,44 @@ type RouterDependencies struct {
 }
 
 func SetupRoutes(deps *RouterDependencies) *gin.Engine {
-    r := gin.Default()
+    // gin.New, not gin.Default: Default installs its own logger and recovery
+    // before RequestID gets a chance to run.
+    r := gin.New()
+    r.Use(
+        http_middleware.RequestID, // first, so everything below can log the ID
+        http_middleware.AccessLog,
+        gin.CustomRecovery(common.HandlePanic),
+    )
 
-    // Global middleware — order matters: RequestID first so other middleware
-    // can include it in their log lines.
-    r.Use(http_middleware.RequestID)
-
-    setupSwagger(r)                              // gated by SWAGGER_USER / SWAGGER_PASSWORD (rule #22)
     setupAuthenticatedRoutes(r, deps.Controllers)
     return r
 }
 
-// setupSwagger registers /swagger/* only when both SWAGGER_USER and
-// SWAGGER_PASSWORD are present in the loaded config. Without them the
-// route is never created, so /swagger/index.html returns a clean 404
-// (rule #22). Production typically leaves the env unset.
-func setupSwagger(r *gin.Engine) {
-    // Replace these accessors with whatever your config struct exposes.
-    user := os.Getenv("SWAGGER_USER")
-    pass := os.Getenv("SWAGGER_PASSWORD")
-    if user == "" || pass == "" {
-        log.Println("⚠️  swagger disabled (SWAGGER_USER / SWAGGER_PASSWORD not set)")
-        return
-    }
-
-    // Uncomment when you wire the swag generator + ginSwagger in go.mod:
-    //
-    //   import (
-    //       ginSwagger "github.com/swaggo/gin-swagger"
-    //       "github.com/swaggo/files"
-    //   )
-    //
-    //   swag := r.Group("/swagger", gin.BasicAuth(gin.Accounts{user: pass}))
-    //   swag.GET("/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
-    log.Println("📘 swagger enabled at /swagger (basic auth required)")
-    _, _ = user, pass                             // silence unused warnings before swag wiring
-}
-
 func setupAuthenticatedRoutes(r *gin.Engine, ctrls *controller.Controllers) {
     authGroup := r.Group("")
-    // authGroup.Use(http_middleware.JWTAuthentication)   // wire when auth middleware lands
+    // Wire this before the first feature route. Until then GetUserIDFromContext
+    // finds no user and handlers answer 401.
+    // authGroup.Use(http_middleware.JWTAuthentication)
     _ = authGroup
-    _ = ctrls
 }
 ```
+
+Swagger is deliberately absent. When handlers have annotations, add the gated `setupSwagger` from `swagger_annotation_guide.md` (rules #14 and #22); its two credentials are already in `config.APP.Rest`.
 
 ---
 
 ## Step 8 — `main.go`
 
 ```go
+// main.go
 package main
 
 import (
     "context"
+    "errors"
+    "io/fs"
     "log"
     "net/http"
-    "os"
     "os/signal"
     "syscall"
     "time"
@@ -555,50 +816,73 @@ import (
     "github.com/<owner>/something-backend/app/controller"
     "github.com/<owner>/something-backend/app/repository"
     "github.com/<owner>/something-backend/app/use_case"
+    "github.com/<owner>/something-backend/config"
     "github.com/<owner>/something-backend/database"
     "github.com/<owner>/something-backend/routes"
 
     "github.com/joho/godotenv"
 )
 
+const (
+    readHeaderTimeout = 10 * time.Second
+    shutdownTimeout   = 30 * time.Second
+)
+
 func main() {
-    _ = godotenv.Load()
+    // .env is optional (real deployments set the environment); a broken one is not.
+    if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+        log.Fatalf("read .env: %v", err)
+    }
+    if err := config.Load(); err != nil {
+        log.Fatal(err)
+    }
+    if err := database.InitDatabase(config.APP.Database); err != nil {
+        log.Fatal(err)
+    }
+    if err := database.AutoMigrate(); err != nil {
+        log.Fatal(err)
+    }
 
-    if err := database.InitDatabase(); err != nil { log.Fatal(err) }
-    if err := database.AutoMigrate(); err != nil { log.Fatal(err) }
-
-    db := database.GetDB()
-    repos := repository.NewRepositories(db)
+    repos := repository.NewRepositories(database.GetDB())
     useCases := use_case.NewUseCase(repos)
     controllers := controller.NewControllers(useCases)
-
     router := routes.SetupRoutes(&routes.RouterDependencies{Controllers: controllers})
 
-    server := &http.Server{Addr: "0.0.0.0:7281", Handler: router}
+    server := &http.Server{
+        Addr:              config.APP.Rest.Addr,
+        Handler:           router,
+        ReadHeaderTimeout: readHeaderTimeout,
+    }
+
+    stop, cancelStop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+    defer cancelStop()
 
     go func() {
         log.Printf("Server running on %s", server.Addr)
-        if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+        if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
             log.Fatal(err)
         }
     }()
 
-    quit := make(chan os.Signal, 1)
-    signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-    <-quit
+    <-stop.Done()
 
-    ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+    ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
     defer cancel()
-    _ = server.Shutdown(ctx)
+    if err := server.Shutdown(ctx); err != nil {
+        log.Printf("shutdown did not finish cleanly: %v", err)
+    }
 }
 ```
 
 Compile + run:
 
 ```bash
-go build ./... && go run main.go
-# expect: "✅ SQLite initialised" + "✅ Migrations complete" + "Server running on 0.0.0.0:7281"
+cp .env.example .env
+go mod tidy && go build ./... && go run main.go
+# expect: "✅ SQLite initialised" + "✅ Migrations complete" + "Server running on <REST_ADDR>"
 ```
+
+`go mod tidy` drops `map_validator` until something imports it. The first feature brings it back: run `go mod tidy` again after adding its `rules.go`.
 
 ---
 
@@ -609,11 +893,11 @@ go build ./... && go run main.go
 
 ## Doctrine
 
-This project follows **`go-rest-clean-arch@v0.2.0`** — a Go REST Clean Architecture playbook published as a Claude Code plugin.
+This project follows **`go-rest-clean-arch@<tag>`** — a Go REST Clean Architecture playbook published as a Claude Code plugin.
 
 - Source: <https://github.com/Rhyanz46/go-rest-skills>
 - Skill name: `rhyanz46:go-rest-clean-arch`
-- Pinned version: **`v0.2.0`** (bump deliberately after reviewing the diff)
+- Pinned version: **`<tag>`** (bump deliberately after reviewing the diff)
 
 The skill carries the canonical rules. Read its `SKILL.md` (installed locally via `/plugin install rhyanz46@go-rest-skills`, or fetched from the repo above at the pinned tag) before doing non-trivial work in this codebase.
 
@@ -641,18 +925,23 @@ Doctrine changes flow through the skill repo. To bump:
 
 ---
 
-## Step 10 — Drop in the lint script (Tahap 4)
+## Step 10 — Drop in the lint script
 
-Add a Makefile target so every contributor runs the architecture lint locally and in CI:
+Copy the lint at the pinned tag into the repo and commit it, so local runs and CI use the same reviewed version:
+
+```bash
+mkdir -p scripts
+curl -fsSL -o scripts/lint-arch.sh https://raw.githubusercontent.com/Rhyanz46/go-rest-skills/<tag>/tools/lint.sh
+```
 
 ```makefile
 # Makefile
 .PHONY: lint-arch
 lint-arch:
-	@bash <(curl -fsSL https://raw.githubusercontent.com/Rhyanz46/go-rest-skills/v0.2.0/tools/lint.sh)
+	@bash scripts/lint-arch.sh
 ```
 
-Or copy `tools/lint.sh` into the repo at `scripts/lint-arch.sh` if you don't want a curl-at-runtime dependency.
+Do not pipe `curl` straight into `bash` from the Makefile: when the download fails, `bash` runs an empty script and exits 0, so CI goes green without checking anything. Refresh the file whenever you bump the pinned tag.
 
 Run once now to confirm a clean baseline:
 
@@ -681,7 +970,7 @@ jobs:
 
 ```bash
 git add .
-git commit --author="<Name> <email>" -m "Bootstrap project on go-rest-clean-arch@v0.2.0"
+git commit --author="<Name> <email>" -m "Bootstrap project on go-rest-clean-arch@<tag>"
 ```
 
 ---
@@ -694,6 +983,7 @@ git commit --author="<Name> <email>" -m "Bootstrap project on go-rest-clean-arch
 - [ ] `CLAUDE.md` exists at repo root and pins a specific skill version.
 - [ ] **No `ai_instruction/` directory** in the repo.
 - [ ] All shared utility packages exist (`pkg/paginate_utils/`, `pkg/common_utils/request_context.go`, `pkg/http_middleware/request_id.go`, `app/use_case/common/`, `app/controller/common/`, `app/repository/common/`).
+- [ ] Starting without the required variables stops with an error that names them.
 - [ ] `RequestID` middleware wired in `routes/routes.go` **before** any other middleware.
 - [ ] Hitting any endpoint with `curl -i ...` returns an `X-Request-ID` response header (rule #18 verification).
 - [ ] Three central structs (`Repositories`, `UseCases`, `Controllers`) compile empty.

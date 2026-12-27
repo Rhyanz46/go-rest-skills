@@ -1,10 +1,10 @@
 # Feature Recipe — End-to-End Walkthrough
 
-This file is the **concrete, file-by-file recipe** for adding a new feature in this Clean Architecture style. Read this when SKILL.md says "follow the layer order" and you need to know which file goes where, how the central wiring fits together, and how to handle the awkward bits (ownership filters, computed filters that depend on user TZ, datetime input validation).
+This file is the **concrete, file-by-file recipe** for adding a new feature in this Clean Architecture style. Read this when SKILL.md says "follow the layer order" and you need to know which file goes where, how the central wiring fits together, and how to handle the awkward bits (ownership filters, computed filters that depend on the user's timezone, datetime input validation).
 
-The example feature throughout this doc is **`reminders`** — a CRUD feature where each row has `id`, `owner_user_id`, `title`, `due_at`, `created_at`, `updated_at`, with a list endpoint that supports pagination plus a computed filter `?status=upcoming|past` derived from `due_at` vs "now in user's TZ".
+The example feature throughout this doc is **`reminders`** — a CRUD feature where each row has `id`, `owner_user_id`, `title`, `due_at`, `created_at`, `updated_at`, with a list endpoint that supports pagination plus a computed filter `?status=upcoming|past|today` derived from `due_at`.
 
-> **All file paths and patterns below are taken from a real working project.** When in doubt, grep that project for one of the existing features (`track`, `friends`, `sharing`, `template_plan`, `persona`) and mirror its shape.
+> **Every Go block below compiles against the project from `bootstrap-new-project.md`.** Replace `github.com/<owner>/something-backend` with your module path. If the codebase already has a feature, mirror its shape.
 
 ---
 
@@ -21,7 +21,7 @@ app/
       models.go                 ← domain-level structs returned to the use_case
       filters.go                ← <Entity>Filter struct + applyXFilters helper
       interfaces.go             ← RemindersRepository interface + RepositoryDependencies
-      repository.go             ← struct + concrete methods (GetOne / Create / Update / Delete / List / Count)
+      repository.go             ← concrete methods (GetOne / Create / Update / Delete / List / Count)
 
   use_case/
     reminders_use_case/
@@ -35,6 +35,7 @@ app/
       models.go                 ← HTTP request/response structs (json tags only, NO binding tags)
       rules.go                  ← *Rules vars built with map_validator.BuildRoles()
       interfaces.go             ← RemindersController interface + ControllerDependencies
+      transform.go              ← use_case response → HTTP response mapping
       controller.go             ← gin handlers + Swagger annotations
 ```
 
@@ -45,10 +46,12 @@ Filenames are **exact**, not suggestions. A new feature that calls its repo file
 ## 2. Schema — `database/schemas/reminder.go`
 
 ```go
+// database/schemas/reminder.go
 package schemas
 
 import (
     "time"
+
     "github.com/google/uuid"
 )
 
@@ -71,12 +74,10 @@ Then **register the schema in `database/database.go`'s `AutoMigrate()` function*
 func AutoMigrate() error {
     // ...
     models := []interface{}{
-        &schemas.TrackSetting{},
         // ... existing schemas ...
         &schemas.Reminder{},      // ← add at the bottom (or in a logical group)
     }
-    if err := DB.AutoMigrate(models...); err != nil { /* ... */ }
-    return nil
+    // ... unchanged ...
 }
 ```
 
@@ -89,12 +90,15 @@ func AutoMigrate() error {
 ### `app/repository/reminders_repository/models.go`
 
 ```go
+// app/repository/reminders_repository/models.go
 package reminders_repository
 
 import (
     "time"
+
+    "github.com/<owner>/something-backend/database/schemas"
+
     "github.com/google/uuid"
-    "planner-backend/database/schemas"
 )
 
 type Reminder struct {
@@ -129,30 +133,52 @@ func transformFromSchema(s schemas.Reminder) Reminder {
 ### `app/repository/reminders_repository/filters.go`
 
 ```go
+// app/repository/reminders_repository/filters.go
 package reminders_repository
 
 import (
     "time"
+
     "github.com/google/uuid"
     "gorm.io/gorm"
 )
 
+// ReminderOrder is a closed set. ORDER BY cannot be parameterised, so a free
+// string that reaches it from a request would be SQL injection.
+type ReminderOrder string
+
+const (
+    OrderByDueAtAsc  ReminderOrder = "due_at ASC, id ASC"
+    OrderByDueAtDesc ReminderOrder = "due_at DESC, id DESC"
+)
+
 type ReminderFilter struct {
     Id          *uint
-    Ids         []uint
+    Ids         []uint // nil = no filter; empty = match nothing
     OwnerUserID *uuid.UUID
-    DueAtFrom   *time.Time     // inclusive
-    DueAtTo     *time.Time     // exclusive
-    OrderBy     *string
+    DueAtFrom   *time.Time // inclusive
+    DueAtTo     *time.Time // exclusive
+    OrderBy     ReminderOrder
 }
 
+// Times are compared in UTC: SQLite stores them as text, so mixed offsets would
+// sort wrongly.
 func applyReminderFilters(q *gorm.DB, f ReminderFilter) *gorm.DB {
-    if f.Id != nil          { q = q.Where("id = ?", *f.Id) }
-    if len(f.Ids) > 0       { q = q.Where("id IN ?", f.Ids) }
-    if f.OwnerUserID != nil { q = q.Where("owner_user_id = ?", *f.OwnerUserID) }
-    if f.DueAtFrom != nil   { q = q.Where("due_at >= ?", *f.DueAtFrom) }
-    if f.DueAtTo != nil     { q = q.Where("due_at < ?",  *f.DueAtTo) }
-    if f.OrderBy != nil     { q = q.Order(*f.OrderBy) }
+    if f.Id != nil {
+        q = q.Where("id = ?", *f.Id)
+    }
+    if f.Ids != nil {
+        q = q.Where("id IN ?", f.Ids)
+    }
+    if f.OwnerUserID != nil {
+        q = q.Where("owner_user_id = ?", *f.OwnerUserID)
+    }
+    if f.DueAtFrom != nil {
+        q = q.Where("due_at >= ?", f.DueAtFrom.UTC())
+    }
+    if f.DueAtTo != nil {
+        q = q.Where("due_at < ?", f.DueAtTo.UTC())
+    }
     return q
 }
 ```
@@ -162,6 +188,17 @@ func applyReminderFilters(q *gorm.DB, f ReminderFilter) *gorm.DB {
 ### `app/repository/reminders_repository/interfaces.go`
 
 ```go
+// app/repository/reminders_repository/interfaces.go
+package reminders_repository
+
+import (
+    "context"
+
+    "github.com/<owner>/something-backend/pkg/paginate_utils"
+
+    "gorm.io/gorm"
+)
+
 type RemindersRepository interface {
     GetOne(ctx context.Context, filter ReminderFilter) (*Reminder, int, error)
     Create(ctx context.Context, data CreateReminderRequest) (*Reminder, int, error)
@@ -172,17 +209,121 @@ type RemindersRepository interface {
 }
 
 type RepositoryDependencies struct {
-    DB interface { WithContext(ctx context.Context) *gorm.DB }
+    DB interface {
+        WithContext(ctx context.Context) *gorm.DB
+    }
 }
 
-type remindersRepository struct { db *gorm.DB }
+type remindersRepository struct{ deps RepositoryDependencies }
 
 func NewRemindersRepository(deps RepositoryDependencies) RemindersRepository {
-    return &remindersRepository{ db: deps.DB.WithContext(context.Background()) }
+    return &remindersRepository{deps: deps}
 }
 ```
 
-`repository.go` is then mechanical — see any existing repo (`track_repository/repository.go`) for the canonical body.
+`List` and `Count` return the total as an extra value. The status code and the error are always the last two (rule #5).
+
+### `app/repository/reminders_repository/repository.go`
+
+```go
+// app/repository/reminders_repository/repository.go
+package reminders_repository
+
+import (
+    "context"
+    "net/http"
+
+    "github.com/<owner>/something-backend/app/repository/common"
+    "github.com/<owner>/something-backend/database/schemas"
+    "github.com/<owner>/something-backend/pkg/paginate_utils"
+
+    "gorm.io/gorm"
+)
+
+// query always starts from the caller's ctx, so cancellation and tracing work.
+func (r *remindersRepository) query(ctx context.Context, filter ReminderFilter) *gorm.DB {
+    return applyReminderFilters(r.deps.DB.WithContext(ctx).Model(&schemas.Reminder{}), filter)
+}
+
+func (r *remindersRepository) GetOne(ctx context.Context, filter ReminderFilter) (*Reminder, int, error) {
+    var row schemas.Reminder
+    if err := r.query(ctx, filter).First(&row).Error; err != nil {
+        code, mapped := common.HandleGORMError(err)
+        return nil, code, mapped
+    }
+    reminder := transformFromSchema(row)
+    return &reminder, http.StatusOK, nil
+}
+
+func (r *remindersRepository) Create(ctx context.Context, data CreateReminderRequest) (*Reminder, int, error) {
+    row := schemas.Reminder{OwnerUserID: data.OwnerUserID, Title: data.Title, DueAt: data.DueAt.UTC()}
+    if err := r.deps.DB.WithContext(ctx).Create(&row).Error; err != nil {
+        code, mapped := common.HandleGORMError(err)
+        return nil, code, mapped
+    }
+    reminder := transformFromSchema(row)
+    return &reminder, http.StatusCreated, nil
+}
+
+func (r *remindersRepository) Update(ctx context.Context, filter ReminderFilter, data UpdateReminderRequest) (*Reminder, int, error) {
+    changes := map[string]interface{}{}
+    if data.Title != nil {
+        changes["title"] = *data.Title
+    }
+    if data.DueAt != nil {
+        changes["due_at"] = data.DueAt.UTC()
+    }
+    if len(changes) > 0 {
+        if err := r.query(ctx, filter).Updates(changes).Error; err != nil {
+            code, mapped := common.HandleGORMError(err)
+            return nil, code, mapped
+        }
+    }
+    return r.GetOne(ctx, filter) // 404 when the filter matched nothing
+}
+
+func (r *remindersRepository) Delete(ctx context.Context, filter ReminderFilter) (int, error) {
+    result := r.query(ctx, filter).Delete(&schemas.Reminder{})
+    if result.Error != nil {
+        return common.HandleGORMError(result.Error)
+    }
+    if result.RowsAffected == 0 {
+        return common.HandleGORMError(gorm.ErrRecordNotFound)
+    }
+    return http.StatusOK, nil
+}
+
+func (r *remindersRepository) List(ctx context.Context, filter ReminderFilter, paginate *paginate_utils.PaginateData) ([]Reminder, int64, int, error) {
+    total, code, err := r.Count(ctx, filter)
+    if err != nil {
+        return nil, 0, code, err
+    }
+
+    order := filter.OrderBy
+    if order == "" {
+        order = OrderByDueAtAsc // pages are only stable with a fixed order
+    }
+    var rows []schemas.Reminder
+    if err := r.query(ctx, filter).Order(string(order)).Scopes(paginate_utils.Paginate(paginate)).Find(&rows).Error; err != nil {
+        code, mapped := common.HandleGORMError(err)
+        return nil, 0, code, mapped
+    }
+    reminders := make([]Reminder, len(rows))
+    for i, row := range rows {
+        reminders[i] = transformFromSchema(row)
+    }
+    return reminders, total, http.StatusOK, nil
+}
+
+func (r *remindersRepository) Count(ctx context.Context, filter ReminderFilter) (int64, int, error) {
+    var total int64
+    if err := r.query(ctx, filter).Count(&total).Error; err != nil {
+        code, mapped := common.HandleGORMError(err)
+        return 0, code, mapped
+    }
+    return total, http.StatusOK, nil
+}
+```
 
 ---
 
@@ -193,97 +334,225 @@ func NewRemindersRepository(deps RepositoryDependencies) RemindersRepository {
 The controller pulls `userID` from the JWT context once and passes it as an explicit parameter. **The use_case never touches `*gin.Context` or `auth_utils.GetAuthClaim`.**
 
 ```go
-// use_case/reminders_use_case/interfaces.go
+// app/use_case/reminders_use_case/interfaces.go
+package reminders_use_case
+
+import (
+    "context"
+    "time"
+
+    "github.com/<owner>/something-backend/app/repository/reminders_repository"
+    "github.com/<owner>/something-backend/pkg/paginate_utils"
+
+    "github.com/google/uuid"
+)
+
 type RemindersUseCase interface {
-    List(ctx context.Context, ownerID uuid.UUID, statusFilter string, paginate *paginate_utils.PaginateData) (*ReminderListResponse, int, error)
+    List(ctx context.Context, ownerID uuid.UUID, req ListRemindersRequest, paginate *paginate_utils.PaginateData) (*ReminderListResponse, int, error)
     Get(ctx context.Context, ownerID uuid.UUID, id uint) (*ReminderResponse, int, error)
     Create(ctx context.Context, ownerID uuid.UUID, req CreateReminderRequest) (*ReminderResponse, int, error)
     Update(ctx context.Context, ownerID uuid.UUID, id uint, req UpdateReminderRequest) (*ReminderResponse, int, error)
     Delete(ctx context.Context, ownerID uuid.UUID, id uint) (int, error)
 }
+
+type UseCaseDependencies struct {
+    RemindersRepo reminders_repository.RemindersRepository
+}
+
+type remindersUseCase struct{ deps UseCaseDependencies }
+
+func NewRemindersUseCase(deps UseCaseDependencies) RemindersUseCase {
+    return &remindersUseCase{deps: deps}
+}
+
+const (
+    StatusUpcoming = "upcoming"
+    StatusPast     = "past"
+    StatusToday    = "today" // filter only: "today" depends on the user's timezone
+)
+
+type ListRemindersRequest struct {
+    Status   string // "" = all
+    Timezone string // IANA name; only used by StatusToday
+}
+
+type CreateReminderRequest struct {
+    Title string
+    DueAt time.Time
+}
+
+type UpdateReminderRequest struct {
+    Title *string
+    DueAt *time.Time
+}
+
+// Domain-level: no GORM tags, no JSON tags (rule #6).
+type ReminderResponse struct {
+    ID        uint
+    Title     string
+    DueAt     time.Time
+    Status    string // computed: StatusUpcoming | StatusPast
+    CreatedAt time.Time
+    UpdatedAt time.Time
+}
+
+type ReminderListResponse struct {
+    Items      []ReminderResponse
+    Pagination *paginate_utils.Pagination
+}
 ```
 
-Every method takes `ownerID uuid.UUID` explicitly. Implementations forward it to `repo` filters as `OwnerUserID: &ownerID`.
+Every method takes `ownerID uuid.UUID` explicitly. Implementations forward it to the repo filter as `OwnerUserID: &ownerID`.
 
-### Computed filter `?status=upcoming|past` — translation lives in the use_case
+### Computed filter `?status=` — translation lives in the use_case
 
 ```go
-// use_case/reminders_use_case/usecase.go
-func (r *remindersUseCase) List(ctx context.Context, ownerID uuid.UUID, statusFilter string, paginate *paginate_utils.PaginateData) (*ReminderListResponse, int, error) {
-    filter := reminders_repository.ReminderFilter{ OwnerUserID: &ownerID }
+// app/use_case/reminders_use_case/usecase.go
+package reminders_use_case
 
-    if statusFilter != "" {
-        loc, _ := common.LoadLocationOrDefault(r.getUserTimezone(ctx, ownerID))
-        nowInTz := time.Now().In(loc)
-        switch statusFilter {
-        case "upcoming":
-            filter.DueAtFrom = &nowInTz
-        case "past":
-            filter.DueAtTo = &nowInTz
-        default:
-            return nil, http.StatusBadRequest, errors.New("status must be 'upcoming' or 'past'")
+import (
+    "context"
+    "net/http"
+    "time"
+
+    "github.com/<owner>/something-backend/app/repository/reminders_repository"
+    "github.com/<owner>/something-backend/app/use_case/common"
+    "github.com/<owner>/something-backend/pkg/paginate_utils"
+
+    "github.com/google/uuid"
+)
+
+func (u *remindersUseCase) List(ctx context.Context, ownerID uuid.UUID, req ListRemindersRequest, paginate *paginate_utils.PaginateData) (*ReminderListResponse, int, error) {
+    now := time.Now()
+    filter := reminders_repository.ReminderFilter{OwnerUserID: &ownerID}
+
+    switch req.Status {
+    case "":
+        // no status filter
+    case StatusUpcoming:
+        filter.DueAtFrom = &now
+    case StatusPast:
+        filter.DueAtTo = &now
+    case StatusToday:
+        loc, tz := common.LoadLocationOrDefault(req.Timezone)
+        if req.Timezone != "" && tz != req.Timezone {
+            return nil, http.StatusBadRequest, common.NewValidationError("timezone is not a known IANA name")
         }
+        start := common.StartOfDayInTZ(now, loc)
+        end := start.AddDate(0, 0, 1)
+        filter.DueAtFrom, filter.DueAtTo = &start, &end
+    default:
+        return nil, http.StatusBadRequest, common.NewValidationError("status must be 'upcoming', 'past' or 'today'")
     }
 
-    items, total, code, err := r.remindersRepo.List(ctx, filter, paginate)
-    if err != nil { return nil, code, common.RepositoryErrorToDomain(code, err) }
+    items, total, code, err := u.deps.RemindersRepo.List(ctx, filter, paginate)
+    if err != nil {
+        return nil, code, common.RepositoryErrorToDomain(code, err)
+    }
+    return transformToListResponse(items, paginate, total, now), http.StatusOK, nil
+}
 
-    resp := r.transformToListResponse(items, paginate, total)
-    return resp, http.StatusOK, nil
+func (u *remindersUseCase) Get(ctx context.Context, ownerID uuid.UUID, id uint) (*ReminderResponse, int, error) {
+    item, code, err := u.deps.RemindersRepo.GetOne(ctx, ownedReminder(ownerID, id))
+    if err != nil {
+        return nil, code, common.RepositoryErrorToDomain(code, err)
+    }
+    resp := transformToReminderResponse(*item, time.Now())
+    return &resp, code, nil
+}
+
+func (u *remindersUseCase) Create(ctx context.Context, ownerID uuid.UUID, req CreateReminderRequest) (*ReminderResponse, int, error) {
+    item, code, err := u.deps.RemindersRepo.Create(ctx, reminders_repository.CreateReminderRequest{
+        OwnerUserID: ownerID, Title: req.Title, DueAt: req.DueAt,
+    })
+    if err != nil {
+        return nil, code, common.RepositoryErrorToDomain(code, err)
+    }
+    resp := transformToReminderResponse(*item, time.Now())
+    return &resp, code, nil
+}
+
+func (u *remindersUseCase) Update(ctx context.Context, ownerID uuid.UUID, id uint, req UpdateReminderRequest) (*ReminderResponse, int, error) {
+    if err := validateUpdateRequest(req); err != nil {
+        return nil, http.StatusBadRequest, err
+    }
+    item, code, err := u.deps.RemindersRepo.Update(ctx, ownedReminder(ownerID, id), reminders_repository.UpdateReminderRequest{
+        Title: req.Title, DueAt: req.DueAt,
+    })
+    if err != nil {
+        return nil, code, common.RepositoryErrorToDomain(code, err)
+    }
+    resp := transformToReminderResponse(*item, time.Now())
+    return &resp, code, nil
+}
+
+func (u *remindersUseCase) Delete(ctx context.Context, ownerID uuid.UUID, id uint) (int, error) {
+    code, err := u.deps.RemindersRepo.Delete(ctx, ownedReminder(ownerID, id))
+    return code, common.RepositoryErrorToDomain(code, err)
+}
+
+// ownedReminder always filters on the owner as well: another user's ID gives 404.
+func ownedReminder(ownerID uuid.UUID, id uint) reminders_repository.ReminderFilter {
+    return reminders_repository.ReminderFilter{Id: &id, OwnerUserID: &ownerID}
 }
 ```
 
 Three things to notice:
 
-1. The use_case **owns the timezone-aware translation**. The repo only sees concrete instants.
-2. `getUserTimezone(ctx, ownerID)` mirrors the helper used by `track_use_case` — if your feature needs the user's TZ and the helper doesn't exist yet for your repo, copy the pattern (it's a single small method that reads `track_settings.timezone`).
+1. The use_case **owns the translation**. The repo only sees concrete instants.
+2. `upcoming` and `past` compare two instants, so no timezone is involved. Only `today` needs one, because "today" starts at a different instant for each user. Here the client sends it; if your project stores a timezone per user, pass that value in instead.
 3. **Never call `time.LoadLocation` directly** — always go through `common.LoadLocationOrDefault` (rule #10).
+
+```go
+// app/use_case/reminders_use_case/validation.go
+package reminders_use_case
+
+import "github.com/<owner>/something-backend/app/use_case/common"
+
+// Shape checks (type, length, format) live in the controller's rules.go.
+// Only rules about the request as a whole belong here.
+func validateUpdateRequest(req UpdateReminderRequest) error {
+    if req.Title == nil && req.DueAt == nil {
+        return common.NewValidationError("nothing to update")
+    }
+    return nil
+}
+```
 
 ### Computed response field — derive at the use_case transform, mirror in controller
 
 ```go
-// use_case/reminders_use_case/interfaces.go
-type ReminderResponse struct {
-    ID        uint      `json:"-"`        // domain-level — JSON tags optional here
-    OwnerUserID uuid.UUID
-    Title     string
-    DueAt     time.Time
-    Status    string                       // computed: "upcoming" | "past"
-    CreatedAt time.Time
-    UpdatedAt time.Time
-}
+// app/use_case/reminders_use_case/transform.go
+package reminders_use_case
 
-// use_case/reminders_use_case/transform.go
-func (r *remindersUseCase) transformToReminderResponse(ctx context.Context, item reminders_repository.Reminder) ReminderResponse {
-    loc, _ := common.LoadLocationOrDefault(r.getUserTimezone(ctx, item.OwnerUserID))
-    status := "upcoming"
-    if item.DueAt.Before(time.Now().In(loc)) { status = "past" }
+import (
+    "time"
+
+    "github.com/<owner>/something-backend/app/repository/reminders_repository"
+    "github.com/<owner>/something-backend/pkg/paginate_utils"
+)
+
+func transformToReminderResponse(item reminders_repository.Reminder, now time.Time) ReminderResponse {
+    status := StatusUpcoming
+    if item.DueAt.Before(now) {
+        status = StatusPast
+    }
     return ReminderResponse{
-        ID: item.ID, OwnerUserID: item.OwnerUserID, Title: item.Title,
-        DueAt: item.DueAt, Status: status,
+        ID: item.ID, Title: item.Title, DueAt: item.DueAt, Status: status,
         CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt,
     }
 }
-```
 
-For list responses, fetch the user's loc **once** before the loop (or pass it in) — calling `getUserTimezone` per item is N+1 (rule #11).
-
-```go
-func (r *remindersUseCase) transformToListResponse(items []reminders_repository.Reminder, paginate *paginate_utils.PaginateData, total int64) *ReminderListResponse {
-    if len(items) == 0 {
-        return &ReminderListResponse{ Items: []ReminderResponse{}, Pagination: paginate_utils.NewPagination(paginate, 0) }
+func transformToListResponse(items []reminders_repository.Reminder, paginate *paginate_utils.PaginateData, total int64, now time.Time) *ReminderListResponse {
+    out := make([]ReminderResponse, len(items)) // never nil, so JSON shows [] and not null
+    for i, item := range items {
+        out[i] = transformToReminderResponse(item, now)
     }
-    loc, _ := common.LoadLocationOrDefault(r.getUserTimezone(context.Background(), items[0].OwnerUserID)) // single TZ lookup
-    now := time.Now().In(loc)
-    out := make([]ReminderResponse, len(items))
-    for i, it := range items {
-        status := "upcoming"
-        if it.DueAt.Before(now) { status = "past" }
-        out[i] = ReminderResponse{ /* ... use `now` and `loc` here ... */ Status: status }
-    }
-    return &ReminderListResponse{ Items: out, Pagination: paginate_utils.NewPagination(paginate, total) }
+    return &ReminderListResponse{Items: out, Pagination: paginate_utils.NewPagination(paginate, total)}
 }
 ```
+
+`now` is read once per request and passed in. Anything else the items share (a user setting, a lookup) is fetched once in the use_case and passed in the same way: a query inside the loop is N+1 (rule #11). Times leave the API in UTC (rule #13).
 
 ---
 
@@ -293,22 +562,66 @@ func (r *remindersUseCase) transformToListResponse(items []reminders_repository.
 
 ```go
 // app/controller/reminders_controller/models.go
+package reminders_controller
+
+import (
+    "time"
+
+    "github.com/<owner>/something-backend/pkg/paginate_utils"
+)
+
 type CreateReminderRequest struct {
     Title string    `json:"title"`
     DueAt time.Time `json:"due_at"`
 }
+
 type UpdateReminderRequest struct {
     Title *string    `json:"title,omitempty"`
     DueAt *time.Time `json:"due_at,omitempty"`
 }
-type ListRemindersRequest struct {
-    Status string `json:"-" form:"status"`
-    Page     int  `json:"-" form:"page"`
-    PageSize int  `json:"-" form:"page_size"`
+
+type ReminderResponse struct {
+    ID        uint      `json:"id"`
+    Title     string    `json:"title"`
+    DueAt     time.Time `json:"due_at"`
+    Status    string    `json:"status"`
+    CreatedAt time.Time `json:"created_at"`
+    UpdatedAt time.Time `json:"updated_at"`
+}
+
+type ReminderListResponse struct {
+    Items      []ReminderResponse         `json:"items"`
+    Pagination *paginate_utils.Pagination `json:"pagination,omitempty"`
 }
 ```
 
-> **Datetime validation note**: `map_validator` v0.0.41 does not ship a dedicated `Time()` constructor. For required ISO-8601 datetime fields, validate the string in `rules.go` with `Str().Regex(<RFC3339-pattern>)` and parse in the controller. Existing precedent: `app/controller/track_controller/rules.go` uses `iso8601DatetimeRegex` for `start`/`end` fields. Reuse that pattern.
+> **Datetime validation note**: `map_validator` (checked at v0.0.48) has no `Time()` constructor. Validate the string in `rules.go` with `Str().Regex(...)` and declare the DTO field as `time.Time`: `ValidateJSON` decodes into it, and an impossible date such as `2020-13-41` comes back as an error (400). No second `time.Parse` is needed.
+
+### `transform.go` — domain response to HTTP response
+
+The use_case structs carry no JSON tags (rule #6). Sending them directly would put `DueAt` instead of `due_at` on the wire.
+
+```go
+// app/controller/reminders_controller/transform.go
+package reminders_controller
+
+import "github.com/<owner>/something-backend/app/use_case/reminders_use_case"
+
+func transformReminder(r reminders_use_case.ReminderResponse) ReminderResponse {
+    return ReminderResponse{
+        ID: r.ID, Title: r.Title, DueAt: r.DueAt, Status: r.Status,
+        CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+    }
+}
+
+func transformReminderList(l reminders_use_case.ReminderListResponse) ReminderListResponse {
+    items := make([]ReminderResponse, len(l.Items))
+    for i, item := range l.Items {
+        items[i] = transformReminder(item)
+    }
+    return ReminderListResponse{Items: items, Pagination: l.Pagination}
+}
+```
 
 ### `rules.go` — single source of validation truth
 
@@ -316,22 +629,51 @@ type ListRemindersRequest struct {
 // app/controller/reminders_controller/rules.go
 package reminders_controller
 
-import "github.com/rhyanz46/map_validator"
+import "github.com/Rhyanz46/go-map-validator/map_validator"
 
-const iso8601 = `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$`
+const (
+    maxTitleLength = 255
+    iso8601        = `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$`
+)
 
 var CreateReminderRules = map_validator.BuildRoles().
-    SetRule("title", map_validator.Str().WithMin(1).WithMax(255)).
+    SetRule("title", map_validator.Str().WithMin(1).WithMax(maxTitleLength)).
     SetRule("due_at", map_validator.Str().Regex(iso8601))
 
 var UpdateReminderRules = map_validator.BuildRoles().
-    SetRule("title",  map_validator.Str().WithMin(1).WithMax(255).Nullable()).
+    SetRule("title", map_validator.Str().WithMin(1).WithMax(maxTitleLength).Nullable()).
     SetRule("due_at", map_validator.Str().Regex(iso8601).Nullable())
+```
 
-var ListRemindersRules = map_validator.BuildRoles().
-    SetRule("status",    map_validator.StrEnum("upcoming", "past").Nullable()).
-    SetRule("page",      map_validator.Int().WithMin(1).Nullable()).
-    SetRule("page_size", map_validator.Int().Between(1, 100).Nullable())
+### `interfaces.go`
+
+```go
+// app/controller/reminders_controller/interfaces.go
+package reminders_controller
+
+import (
+    "github.com/<owner>/something-backend/app/use_case/reminders_use_case"
+
+    "github.com/gin-gonic/gin"
+)
+
+type RemindersController interface {
+    List(c *gin.Context)
+    Get(c *gin.Context)
+    Create(c *gin.Context)
+    Update(c *gin.Context)
+    Delete(c *gin.Context)
+}
+
+type ControllerDependencies struct {
+    RemindersUseCase reminders_use_case.RemindersUseCase
+}
+
+type remindersController struct{ deps ControllerDependencies }
+
+func NewRemindersController(deps ControllerDependencies) RemindersController {
+    return &remindersController{deps: deps}
+}
 ```
 
 ### `controller.go` — canonical handler shape
@@ -340,39 +682,163 @@ Every error path goes through `common.SendError`, which sanitizes 5xx and logs w
 
 ```go
 // app/controller/reminders_controller/controller.go
+package reminders_controller
+
+import (
+    "errors"
+    "net/http"
+    "strconv"
+
+    "github.com/<owner>/something-backend/app/controller/common"
+    "github.com/<owner>/something-backend/app/use_case/reminders_use_case"
+
+    "github.com/Rhyanz46/go-map-validator/map_validator"
+    "github.com/gin-gonic/gin"
+)
+
 // @Summary      Create reminder
 // @Tags         Reminders
 // @Accept       json
 // @Produce      json
 // @Security     BearerAuth
 // @Param        body body CreateReminderRequest true "Reminder payload"
-// @Success      201 {object} common.SuccessResponse
+// @Success      201 {object} common.SuccessResponse{data=ReminderResponse}
 // @Failure      400 {object} common.ErrorResponse
-// @Router       /reminders [post]
+// @Failure      401 {object} common.ErrorResponse
+// @Failure      500 {object} common.ErrorResponse
+// @Router       /api/reminders [post]
 func (ctrl *remindersController) Create(c *gin.Context) {
-    userID, ok := common.GetUserIDFromContext(c)
-    if !ok {
-        common.SendError(c, http.StatusUnauthorized, errors.New("unauthenticated"))
+    ownerID, err := common.GetUserIDFromContext(c)
+    if err != nil {
+        common.SendError(c, http.StatusUnauthorized, err)
         return
     }
-    ownerID, _ := uuid.Parse(userID.(string))
-
     req, err := map_validator.ValidateJSON[CreateReminderRequest](c.Request, CreateReminderRules)
     if err != nil {
         common.SendError(c, http.StatusBadRequest, err)
         return
     }
 
-    dueAt, _ := time.Parse(time.RFC3339, req.DueAt.Format(time.RFC3339))   // already validated by rule
-    resp, code, err := ctrl.useCase.Create(c.Request.Context(), ownerID, reminders_use_case.CreateReminderRequest{
-        Title: req.Title, DueAt: dueAt,
+    resp, code, err := ctrl.deps.RemindersUseCase.Create(c.Request.Context(), ownerID, reminders_use_case.CreateReminderRequest{
+        Title: req.Title, DueAt: req.DueAt,
     })
     if err != nil {
-        common.SendError(c, code, err)   // 4xx → err.Error() to client; 5xx → "internal server error" + request_id, real err logged
+        common.SendError(c, code, err) // 4xx → err.Error(); 5xx → generic message, real err logged
+        return
+    }
+    common.SendSuccess(c, code, transformReminder(*resp))
+}
+
+// @Summary      List reminders
+// @Tags         Reminders
+// @Produce      json
+// @Security     BearerAuth
+// @Param        status    query string false "Filter" Enums(upcoming, past, today)
+// @Param        timezone  query string false "IANA timezone, used by status=today"
+// @Param        page      query int    false "Page number"
+// @Param        page-size query int    false "Items per page"
+// @Success      200 {object} common.SuccessResponse{data=ReminderListResponse}
+// @Failure      400 {object} common.ErrorResponse
+// @Failure      401 {object} common.ErrorResponse
+// @Failure      500 {object} common.ErrorResponse
+// @Router       /api/reminders [get]
+func (ctrl *remindersController) List(c *gin.Context) {
+    ownerID, err := common.GetUserIDFromContext(c)
+    if err != nil {
+        common.SendError(c, http.StatusUnauthorized, err)
+        return
+    }
+    paginate, err := common.GetPaginate(c)
+    if err != nil {
+        common.SendError(c, http.StatusBadRequest, err)
         return
     }
 
-    common.SendSuccess(c, code, resp)
+    resp, code, err := ctrl.deps.RemindersUseCase.List(c.Request.Context(), ownerID, reminders_use_case.ListRemindersRequest{
+        Status: c.Query("status"), Timezone: c.Query("timezone"),
+    }, paginate)
+    if err != nil {
+        common.SendError(c, code, err)
+        return
+    }
+    common.SendSuccess(c, code, transformReminderList(*resp))
+}
+
+// Swagger annotations for the remaining handlers follow the same shape.
+
+func (ctrl *remindersController) Get(c *gin.Context) {
+    ownerID, err := common.GetUserIDFromContext(c)
+    if err != nil {
+        common.SendError(c, http.StatusUnauthorized, err)
+        return
+    }
+    id, err := reminderID(c)
+    if err != nil {
+        common.SendError(c, http.StatusBadRequest, err)
+        return
+    }
+
+    resp, code, err := ctrl.deps.RemindersUseCase.Get(c.Request.Context(), ownerID, id)
+    if err != nil {
+        common.SendError(c, code, err)
+        return
+    }
+    common.SendSuccess(c, code, transformReminder(*resp))
+}
+
+func (ctrl *remindersController) Update(c *gin.Context) {
+    ownerID, err := common.GetUserIDFromContext(c)
+    if err != nil {
+        common.SendError(c, http.StatusUnauthorized, err)
+        return
+    }
+    id, err := reminderID(c)
+    if err != nil {
+        common.SendError(c, http.StatusBadRequest, err)
+        return
+    }
+    req, err := map_validator.ValidateJSON[UpdateReminderRequest](c.Request, UpdateReminderRules)
+    if err != nil {
+        common.SendError(c, http.StatusBadRequest, err)
+        return
+    }
+
+    resp, code, err := ctrl.deps.RemindersUseCase.Update(c.Request.Context(), ownerID, id, reminders_use_case.UpdateReminderRequest{
+        Title: req.Title, DueAt: req.DueAt,
+    })
+    if err != nil {
+        common.SendError(c, code, err)
+        return
+    }
+    common.SendSuccess(c, code, transformReminder(*resp))
+}
+
+func (ctrl *remindersController) Delete(c *gin.Context) {
+    ownerID, err := common.GetUserIDFromContext(c)
+    if err != nil {
+        common.SendError(c, http.StatusUnauthorized, err)
+        return
+    }
+    id, err := reminderID(c)
+    if err != nil {
+        common.SendError(c, http.StatusBadRequest, err)
+        return
+    }
+
+    code, err := ctrl.deps.RemindersUseCase.Delete(c.Request.Context(), ownerID, id)
+    if err != nil {
+        common.SendError(c, code, err)
+        return
+    }
+    common.SendSuccess(c, code, nil)
+}
+
+func reminderID(c *gin.Context) (uint, error) {
+    id, err := strconv.ParseUint(c.Param("id"), 10, strconv.IntSize)
+    if err != nil {
+        return 0, errors.New("id must be a positive number")
+    }
+    return uint(id), nil
 }
 ```
 
@@ -394,7 +860,7 @@ Adding a new feature touches **three constructor files**, in this order:
        // ...
        return &Repositories{
            // ... existing ...
-           Reminders: reminders_repository.NewRemindersRepository(reminders_repository.RepositoryDependencies{DB: dbInterface}),
+           Reminders: reminders_repository.NewRemindersRepository(reminders_repository.RepositoryDependencies{DB: conn}),
        }
    }
    ```
@@ -411,7 +877,6 @@ Adding a new feature touches **three constructor files**, in this order:
            // ... existing ...
            Reminders: reminders_use_case.NewRemindersUseCase(reminders_use_case.UseCaseDependencies{
                RemindersRepo: repos.Reminders,
-               TrackRepo:     repos.Track, // only if you need it for getUserTimezone
            }),
        }
    }
@@ -446,9 +911,8 @@ Add a setup function, then call it from `setupAuthenticatedRoutes`:
 // routes/routes.go
 func setupAuthenticatedRoutes(r *gin.Engine, ctrls *controller.Controllers) {
     authGroup := r.Group("")
-    authGroup.Use(http_middleware.JWTAuthentication)
+    authGroup.Use(http_middleware.JWTAuthentication)   // must set common.CtxKeyUserID; provided by your project
 
-    setupTrackRoutes(authGroup, ctrls.Track)
     // ... existing ...
     setupReminderRoutes(authGroup, ctrls.Reminders)   // ← add this
 }
@@ -487,10 +951,10 @@ Same template per layer. Don't chain.
 ## 9. Quick checklist before declaring done
 
 - [ ] Schema registered in `database/database.go` `AutoMigrate()`
-- [ ] No GORM tags outside `database/schemas/` and `app/repository/<feature>/models.go` (rule #6)
+- [ ] No GORM tags outside `database/schemas/` and `app/repository/<feature>/` (rule #6)
 - [ ] No `*gin.Context` outside `app/controller/` and `pkg/http_middleware/` (rule #7)
 - [ ] No `time.LoadLocation` outside `app/use_case/common/timezone.go` (rule #10)
-- [ ] Every repo/use_case method returns `(result, int, error)` or `(int, error)` (rule #5)
+- [ ] Every repo/use_case method ends in `(…, int, error)`: status code, then error (rule #5)
 - [ ] No loop with `repo.GetOne(...)` inside (rule #11) — mentally simulate N=1000
 - [ ] Validation rules in `rules.go` package-level vars; no `binding:` tags in models (rule #9)
 - [ ] Three constructor files updated (`repositories.go`, `use_cases.go`, `controllers.go`)
@@ -498,6 +962,6 @@ Same template per layer. Don't chain.
 - [ ] All wire formats follow the casing buckets: snake_case JSON keys, kebab-case URL paths/params/query, Pascal-Kebab headers (rule #17)
 - [ ] Every error path uses `common.SendError(c, code, err)`; no direct `c.JSON(...)` for errors (rule #18)
 - [ ] Use_case / repository log lines include `common_utils.RequestIDFrom(ctx)` (rule #18)
-- [ ] `go build ./...` passes; existing tests still green; `make lint-arch` exits 0
+- [ ] `go mod tidy && go build ./...` passes; existing tests still green; `make lint-arch` exits 0
 
 If any box is unchecked, the feature isn't done — fix it before opening the PR.
