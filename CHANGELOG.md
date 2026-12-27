@@ -2,6 +2,15 @@
 
 Semua perubahan signifikan untuk plugin ini dicatat di sini. Versi mengikuti format `MAJOR.MINOR.PATCH`.
 
+## v0.13.0
+
+- **`tools/lint.sh`**: diperbaiki supaya pelanggaran benar-benar terdeteksi dan kegagalan menjalankan cek tidak lagi terlihat "all clean". Exit code: `0` bersih, `1` ada pelanggaran, `2` cek tidak bisa jalan. **Project yang sebelumnya lolos bisa mulai gagal**, karena pelanggaran lama kini terlihat. Ditambah `tools/lint_test.sh`.
+- **Security**: contoh Swagger yang terbuka tanpa auth ditutup; contoh konfigurasi tidak lagi punya password bawaan; contoh hapus data bertransaksi kini mengecek kepemilikan dulu.
+- **Bootstrap & recipe**: import, wiring, dan contoh yang tidak bisa di-compile diperbaiki. Versi skill ditulis `<tag>` dan dicari saat dipakai; lint disalin ke project sebagai `scripts/lint-arch.sh`, bukan `bash <(curl ...)` (unduhan gagal menghasilkan exit `0`).
+- **Panduan ditulis ulang dan dipadatkan**: `app_package.md`, `project_architecture.md`, `main_and_routes_guide.md`, `apm_and_log_guide.md`. Isi sisa project lain dibuang; kode lengkap kini hanya ada di bootstrap dan recipe. Panduan APM memakai modul resmi Elastic, bukan helper `TrackFunction`.
+- **Aturan diselaraskan**: rule #5 menyebut bentuk return untuk `List`, `Count`, dan `Delete`; rule #11 tidak lagi menyarankan `GetByIDs` (bertentangan dengan rule #8); rule #21 semaphore menghormati pembatalan context; rule #23 transaksi hapus berada di repository, bukan use_case. Bagian baru di `anti-patterns.md` untuk rule #25.
+- **`code-review-business`**: Contoh C tidak lagi mengabaikan error tanpa ditandai; Contoh F kini bisa di-compile.
+
 ## v0.12.0
 
 - **`code-review-business`**: tambah dimensi review wajib — **konsistensi perhitungan & logic lintas flow**. Besaran bisnis yang sama (total, fee, pajak, diskon, kuota, transisi status) yang dihitung di lebih dari satu entry-point (checkout vs admin manual vs import) sering drift dan lolos review per-file karena tiap file-nya terlihat benar. Akar tersering: **source of truth berbeda** — mis. fitur statistik/dashboard yang meng-agregat dari tabel/event sendiri, bukan dari data transaksi kanonik, sehingga angkanya selalu meleset. Ditambah Contoh E (mismatch rumus total antar flow) & Contoh F (revenue dashboard tidak terikat data transaksi), plus dua sinyal pattern-recognition. Tetap ikut filosofi skill: divergence bisa bug drift (langsung fix) atau sengaja per-channel (konfirmasi tim dulu).
